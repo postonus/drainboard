@@ -38,4 +38,4 @@ The film on the home page is a recording of the demo. Start `drainboard --demo` 
 
 ## Release
 
-Set the version in `package.blood`, commit, and push a tag like `v0.1.0`. The release workflow builds the binaries, the container image and the npm packages.
+Run `tools/version.sh 0.3.0`, commit, and push to `main`. When that version has no tag, the release workflow runs all checks, builds the binaries, the container image and the npm packages, publishes them and makes the tag.
