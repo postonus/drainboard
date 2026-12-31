@@ -291,13 +291,14 @@ components:
       properties: { waiting: { type: integer }, active: { type: integer }, delayed: { type: integer }, retrying: { type: integer }, blocked: { type: integer }, completed: { type: integer }, failed: { type: integer }, cancelled: { type: integer } }
     Queue:
       type: object
-      required: [source, name, paused, counts, oldestWaiting, recent]
+      required: [source, name, paused, counts, oldestWaiting, workers, recent]
       properties:
         source: { type: string }
         name: { type: string }
         paused: { type: boolean }
         counts: { $ref: '#/components/schemas/Counts' }
         oldestWaiting: { anyOf: [{ $ref: '#/components/schemas/Time' }, { type: 'null' }] }
+        workers: { type: [integer, 'null'], description: 'Workers connected now. Null when the source cannot tell' }
         recent:
           type: object
           description: The last hour

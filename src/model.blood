@@ -66,6 +66,7 @@ pub struct QueueNow {
     pub paused: bool,
     pub counts: Counts,
     pub oldest_waiting: Option<i64>,
+    pub workers: Option<i64> = .None,
 }
 
 @derive(Eq, Show, std.Json)

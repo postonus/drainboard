@@ -46,9 +46,9 @@ export const until = async (what, probe, ms = 20_000) => {
   }
 }
 
-export const start = async (t, args) => {
+export const start = async (t, args, env = {}) => {
   const folder = mkdtempSync(join(tmpdir(), 'drainboard-'))
-  const child = spawn(new URL('../drainboard', import.meta.url).pathname, ['--port', '0', '--db', join(folder, 'history.db'), ...args])
+  const child = spawn(new URL('../drainboard', import.meta.url).pathname, ['--port', '0', '--db', join(folder, 'history.db'), ...args], { env: { ...process.env, ...env } })
   let log = ''
   child.stderr.on('data', (chunk) => (log += chunk))
   const ended = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
@@ -79,8 +79,8 @@ export const start = async (t, args) => {
   return { origin, call, code, log: () => log }
 }
 
-export const startWithAdmin = async (t, args) => {
-  const server = await start(t, args)
+export const startWithAdmin = async (t, args, env) => {
+  const server = await start(t, args, env)
   const setup = await server.call('POST', '/setup', { body: { code: server.code(), name: 'Ada', password: 'correct horse battery' } })
   assert.equal(setup.status, 200)
   const token = async (role) =>

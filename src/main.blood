@@ -12,7 +12,7 @@ struct Flags {
     @cli.Command(last_wins: true, value_name: "IP", help: "address to listen on (default 127.0.0.1, or DRAINBOARD_HOST)") host: Option<str>,
     @cli.Command(last_wins: true, value_name: "PORT", help: "port to listen on (default 7777, or DRAINBOARD_PORT)") port: Option<u16>,
     @cli.Command(last_wins: true, value_name: "FILE", help: "history database (default drainboard.db, or DRAINBOARD_DB)") db: Option<str>,
-    @cli.Command(value_name: "WORD", help: "also hide payload fields whose name contains this word; repeat for more") redact: Vec<str>,
+    @cli.Command(value_name: "WORD", help: "also hide payload fields whose name contains this word; repeat for more (or DRAINBOARD_REDACT, separated by spaces)") redact: Vec<str>,
 }
 
 layer Front(assets: Vec<drainboard.ui.Asset>): http.Exchange {
@@ -93,11 +93,13 @@ fn serve(flags: Flags) needs { std.sys.Host, std.sys.Env, std.sys.Signals, std.s
     let host = setting(flags.host, "DRAINBOARD_HOST", "127.0.0.1")
     let port = flags.port ?? std.num.clamp(std.num.parse_i64(std.sys.Env.var_non_empty("DRAINBOARD_PORT") ?? "7777") ?? 7777, 0, 65535).to_u16()
     let database = setting(flags.db, "DRAINBOARD_DB", if flags.demo { "drainboard-demo.db" } else { "drainboard.db" })
+    let hidden = flags.redact.clone()
+    for word in (std.sys.Env.var_non_empty("DRAINBOARD_REDACT") ?? "").split(" ") { hidden.push(word.clone()) }
     let settings = drainboard.api.Settings {
         sources: move sources,
         allow_actions: flags.allow_actions || flags.demo || (std.sys.Env.var_non_empty("DRAINBOARD_ALLOW_ACTIONS") ?? "") == "true",
         demo: flags.demo,
-        redact: [drainboard.redact.plain(w) for w in flags.redact if !drainboard.redact.plain(w).is_empty()],
+        redact: [drainboard.redact.plain(w) for w in hidden if !drainboard.redact.plain(w).is_empty()],
         version: VERSION,
         database: database.clone(),
     }

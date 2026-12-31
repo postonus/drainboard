@@ -135,7 +135,7 @@ pub struct SourceView {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct QueueView { source: str, name: str, paused: bool, counts: drainboard.Counts, oldest_waiting: Option<i64>, recent: drainboard.store.Recent }
+pub struct QueueView { source: str, name: str, paused: bool, counts: drainboard.Counts, oldest_waiting: Option<i64>, workers: Option<i64>, recent: drainboard.store.Recent }
 
 @derive(std.Json)
 pub struct Match { source: str, job: drainboard.Job }
@@ -261,7 +261,7 @@ pub fn queues(source: str) -> Vec<QueueView> needs { drainboard.Live } {
         if !source.is_empty() && v.name != source { continue }
         for q in v.queues {
             let recent = v.recent.lookup(q.name) ?? drainboard.store.Recent { spark: [0 for _ in 0..12] }
-            out.push(QueueView { source: v.name.clone(), name: q.name.clone(), paused: q.paused, counts: q.counts, oldest_waiting: q.oldest_waiting, recent: recent })
+            out.push(QueueView { source: v.name.clone(), name: q.name.clone(), paused: q.paused, counts: q.counts, oldest_waiting: q.oldest_waiting, workers: q.workers, recent: recent })
         }
     }
     out

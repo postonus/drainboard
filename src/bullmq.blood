@@ -55,6 +55,7 @@ fn pipeline(mut c: redis.Client, commands: Vec<Vec<str>>) -> Vec<redis.Value> ne
 fn text_of(v: redis.Value) -> str {
     match v {
         .Bulk(b) => b.to_str() ?? ""
+        .Verbatim(v) => v.data().to_str() ?? ""
         .SimpleString(s) => s.clone()
         .Int(n) => "$n"
         .Double(_) => "${int_of(v)}"
@@ -167,6 +168,24 @@ pub fn info(config: Config, names: Vec<str>) -> drainboard.Info needs { drainboa
     }
 }
 
+fn connected(mut c: redis.Client) -> Option<Vec<str>> needs { drainboard.Wire, tls.Tls } {
+    let reply = command(mut c, ["CLIENT", "LIST", "TYPE", "normal"]) catch { _ => return .None }
+    let out: Vec<str> = []
+    for line in text_of(reply).split("\n") {
+        let at = line.find(" name=") ?? continue
+        let rest = drainboard.cut(line, at + 6, line.len())
+        out.push(drainboard.cut(rest, 0, rest.find(" ") ?? rest.len()))
+    }
+    .Some(out)
+}
+
+fn workers_on(clients: Vec<str>, prefix: str, queue: str) -> i64 {
+    let own = "$prefix:${std.enc.base64_str(std.bytes.of_str(queue), .Standard)}"
+    let found: i64 = 0
+    for name in clients { if name == own || name.starts_with("$own:w:") { found += 1 } }
+    found
+}
+
 pub fn snapshot(config: Config, names: Vec<str>) -> Vec<drainboard.QueueNow> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
     let c = open(config)?
     defer c.close()
@@ -193,6 +212,7 @@ pub fn snapshot(config: Config, names: Vec<str>) -> Vec<drainboard.QueueNow> nee
         fronts.push(["HMGET", "${config.prefix}:${names[i]}:$id", "timestamp", "delay"])
     }
     let ages = pipeline(mut c, fronts)?
+    let clients = connected(mut c)
     let out: Vec<drainboard.QueueNow> = []
     for i in 0..names.len() {
         let at = i * 11
@@ -209,6 +229,7 @@ pub fn snapshot(config: Config, names: Vec<str>) -> Vec<drainboard.QueueNow> nee
                 failed: int_of(r[at + 7]),
             },
             oldest_waiting: if age.len() == 2 { when(age[0]) } else { .None },
+            workers: if clients is .Some(list) { .Some(workers_on(list, config.prefix, names[i])) } else { .None },
         })
     }
     out
@@ -288,7 +309,7 @@ fn job_from(queue: str, id: str, state: drainboard.State, f: Vec<(str, str)>) ->
         run_at: if state is .Delayed { .Some((created ?? 0) + delay) } else { .None },
         started_at: when(pick(f, "processedOn")),
         finished_at: when(pick(f, "finishedOn")),
-        error: if state is .Failed { pick(f, "failedReason") } else { "" },
+        error: if state is .Failed | .Delayed { pick(f, "failedReason") } else { "" },
         data: drainboard.json_or_text(pick(f, "data")),
         worker: pick(f, "pb"),
         parent: parent_of(pick(f, "parent")),

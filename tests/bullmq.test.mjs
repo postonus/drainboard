@@ -40,6 +40,7 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
     const api = as(server, server.operator)
     const counts = async () => (await api.get('/queues')).find((q) => q.name === 'mail')?.counts
     await until('six failures', async () => (await counts())?.failed === 6)
+    assert.equal((await api.get('/queues')).find((q) => q.name === 'mail').workers, 1)
 
     const page = await api.get('/queues/main/mail/jobs?state=failed&limit=4')
     assert.deepEqual([page.jobs.length, page.total, page.more], [4, 6, true])
@@ -135,3 +136,37 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
     assert.notEqual(totals.runP95, null)
   })
 }
+
+test('an operator sees why a job waits: its last error, and that no worker is left', async (t) => {
+  const prefix = `t${process.pid}w`
+  const connection = new Redis(REDIS, { maxRetriesPerRequest: null })
+  const queue = new six.Queue('mail', { connection, prefix })
+  const worker = new six.Worker('mail', async () => Promise.reject(new Error('Mailbox is full')), {
+    connection: connection.duplicate(),
+    prefix,
+    drainDelay: 1,
+  })
+  worker.on('error', () => {})
+  t.after(async () => {
+    await worker.close(true)
+    await queue.close()
+    const keys = await connection.keys(`${prefix}:*`)
+    if (keys.length) await connection.del(keys)
+    connection.disconnect()
+  })
+  const { id } = await queue.add('send', { phone: '555-0100', to: 'Ada' }, { attempts: 2, backoff: 3_600_000 })
+  const server = await startWithAdmin(t, ['--source', `main=bullmq+${REDIS}?prefix=${prefix}`], { DRAINBOARD_REDACT: 'fax phone' })
+  const api = as(server, server.viewer)
+  const mail = async () => (await api.get('/queues')).find((one) => one.name === 'mail')
+
+  await until('the first try to fail', async () => (await mail())?.counts.delayed === 1)
+  const [job] = (await api.get('/queues/main/mail/jobs?state=delayed&search=mailbox')).jobs
+  assert.deepEqual([job.id, job.error, job.attempts], [id, 'Mailbox is full', 1])
+  assert.deepEqual(job.data, { phone: '[redacted]', to: 'Ada' })
+  assert.equal((await mail()).workers, 1)
+
+  await worker.close()
+  await queue.add('send', { to: 'Bob' })
+  await until('the board to show no workers', async () => (await mail()).workers === 0)
+  assert.equal((await mail()).counts.waiting, 1)
+})
