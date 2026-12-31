@@ -3,7 +3,7 @@ import { createFileRoute, Link, Outlet } from '@tanstack/react-router'
 import * as z from 'zod'
 
 import { StateDot } from '@/components/lane'
-import { CHART_VIEWS, MetricsPanel, Picker, rangeOptions, viewOptions } from '@/components/metrics-panel'
+import { CHART_VIEWS, MetricsPanel, Picker, rangeOptions } from '@/components/metrics-panel'
 import { Empty, Loaded, Page, Panel } from '@/components/page'
 import { SearchBox } from '@/components/search-box'
 import { Badge } from '@/components/ui/badge'
@@ -67,18 +67,8 @@ function QueueDetail() {
           {queue.paused && <Badge variant="outline">Paused</Badge>}
         </span>
       }
-      actions={<QueueActions queue={queue} />}
-    >
-      <section aria-label="Metrics" className="flex flex-col gap-2">
-        <div className="flex flex-wrap justify-between gap-2">
-          <Picker
-            label="Chart"
-            options={viewOptions}
-            value={view}
-            onChange={(next) =>
-              navigate({ search: (old) => ({ ...old, view: next }), replace: true, resetScroll: false })
-            }
-          />
+      actions={
+        <>
           <Picker
             label="Time range"
             options={rangeOptions}
@@ -87,8 +77,20 @@ function QueueDetail() {
               navigate({ search: (old) => ({ ...old, range: next }), replace: true, resetScroll: false })
             }
           />
-        </div>
-        <MetricsPanel range={range} view={view} source={queue.source} queue={queue.name} />
+          <QueueActions queue={queue} />
+        </>
+      }
+    >
+      <section aria-label="Metrics">
+        <MetricsPanel
+          range={range}
+          view={view}
+          onView={(next) =>
+            navigate({ search: (old) => ({ ...old, view: next }), replace: true, resetScroll: false })
+          }
+          source={queue.source}
+          queue={queue.name}
+        />
       </section>
 
       <section aria-label="Jobs" className="flex flex-col gap-3">

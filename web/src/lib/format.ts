@@ -32,6 +32,17 @@ export function formatAgo(ms: number, now = Date.now()) {
   return relative.format(Math.round(delta / DAY), 'day')
 }
 
+export function axisTime(points: readonly { at: number }[]) {
+  const span = (points.at(-1)?.at ?? 0) - (points[0]?.at ?? 0)
+  const formatter = new Intl.DateTimeFormat(
+    'en',
+    span > 2 * DAY
+      ? { month: 'short', day: 'numeric' }
+      : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
+  )
+  return (at: number) => formatter.format(at)
+}
+
 export function formatEvery(ms: number) {
   if (ms % DAY === 0) return ms === DAY ? 'Every day' : `Every ${ms / DAY} days`
   if (ms % HOUR === 0) return ms === HOUR ? 'Every hour' : `Every ${ms / HOUR} hours`

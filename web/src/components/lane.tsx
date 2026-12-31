@@ -7,7 +7,7 @@ export function StateDot({ state, className }: { state: State; className?: strin
   return (
     <span
       aria-hidden
-      className={cn('inline-block size-2 shrink-0 rounded-[2px]', className)}
+      className={cn('inline-block size-2 shrink-0 rounded-full', className)}
       style={{ background: STATE[state].color }}
     />
   )
@@ -35,12 +35,12 @@ export function Lane({ counts, className }: { counts: Counts; className?: string
       role="img"
       aria-label={label}
       title={label}
-      className={cn('flex h-2.5 gap-0.5 overflow-hidden rounded-[3px] bg-muted', className)}
+      className={cn('flex h-2 gap-0.5 overflow-hidden rounded-full bg-muted', className)}
     >
       {states.map((state) => (
         <span
           key={state}
-          className="min-w-1 transition-[flex-grow] duration-300 ease-out first:rounded-l-[3px] last:rounded-r-[3px]"
+          className="min-w-1 transition-[flex-grow] duration-300 ease-out first:rounded-l-full last:rounded-r-full"
           style={{ flex: `${counts[state]} 1 0`, background: STATE[state].color }}
         />
       ))}

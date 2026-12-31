@@ -14,6 +14,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useRouter } from '@tanstack/react-router'
 import { lazy, Suspense, useState, type ReactNode } from 'react'
 
+import { Badge } from '@/components/ui/badge'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -51,17 +52,23 @@ const THEMES: { value: Theme; label: string }[] = [
 ]
 
 function Mark() {
+  const { demo } = useMe()
   return (
     <Link
       to="/"
-      className="focus-visible:ring-sidebar-ring flex items-center gap-2 rounded-md text-base font-semibold tracking-tight text-white outline-none focus-visible:ring-3"
+      className="focus-visible:ring-sidebar-ring text-foreground flex items-center gap-2 rounded-md text-base font-semibold tracking-tight outline-none focus-visible:ring-3"
     >
-      <svg viewBox="0 0 18 16" aria-hidden className="h-4 w-4.5 fill-current">
+      <svg viewBox="0 0 18 16" aria-hidden className="fill-chart-1 h-4 w-4.5">
         <rect width="18" height="3.5" rx="1.75" />
         <rect y="6.25" width="12" height="3.5" rx="1.75" />
         <rect y="12.5" width="6" height="3.5" rx="1.75" />
       </svg>
       Drainboard
+      {demo && (
+        <Badge variant="outline" className="text-muted-foreground">
+          Demo data
+        </Badge>
+      )}
     </Link>
   )
 }
@@ -77,8 +84,8 @@ function Navigation({ compact = false }: { compact?: boolean }) {
           activeOptions={{ exact: item.exact, includeSearch: false }}
           className={
             compact
-              ? 'focus-visible:bg-sidebar-accent relative flex min-h-13 flex-col items-center justify-center gap-0.5 text-[0.6875rem] outline-none data-[status=active]:text-white data-[status=active]:[&_svg]:text-white'
-              : 'hover:bg-sidebar-accent/60 focus-visible:ring-sidebar-ring data-[status=active]:bg-sidebar-accent flex h-8 items-center gap-2.5 rounded-md px-2.5 font-medium outline-none focus-visible:ring-3 data-[status=active]:text-white'
+              ? 'focus-visible:bg-sidebar-accent data-[status=active]:text-foreground relative flex min-h-13 flex-col items-center justify-center gap-0.5 text-[0.6875rem] outline-none data-[status=active]:font-medium'
+              : 'hover:bg-sidebar-accent/60 focus-visible:ring-sidebar-ring data-[status=active]:bg-sidebar-accent data-[status=active]:text-foreground flex h-8 items-center gap-2.5 rounded-lg px-2.5 font-medium transition-colors outline-none focus-visible:ring-3'
           }
         >
           <HugeiconsIcon icon={item.icon} className={compact ? 'size-5' : 'size-4'} />
@@ -87,8 +94,8 @@ function Navigation({ compact = false }: { compact?: boolean }) {
             <span
               className={
                 compact
-                  ? 'num text-sidebar absolute top-1.5 left-1/2 ml-2 rounded-full bg-white px-1.5 text-[0.625rem] font-semibold'
-                  : 'num ml-auto text-xs font-semibold text-white'
+                  ? 'num bg-destructive absolute top-1.5 left-1/2 ml-2 rounded-full px-1.5 text-[0.625rem] font-semibold text-white dark:text-black'
+                  : 'num bg-destructive/10 text-destructive ml-auto rounded-full px-1.5 py-0.5 text-xs leading-none font-semibold'
               }
             >
               {formatCount(open)}
@@ -159,13 +166,8 @@ function AccessNotice() {
     : operator
       ? null
       : 'Your role is viewer, so you can look but not change jobs.'
-  if (!text && !me.demo) return null
-  return (
-    <p className="bg-secondary text-secondary-foreground border-b px-4 py-1.5 text-center text-xs">
-      {me.demo && 'Demo data. '}
-      {text}
-    </p>
-  )
+  if (!text) return null
+  return <p className="text-muted-foreground border-b px-4 py-1.5 text-center text-xs">{text}</p>
 }
 
 export function Shell({ children }: { children: ReactNode }) {
@@ -178,23 +180,25 @@ export function Shell({ children }: { children: ReactNode }) {
     <button
       type="button"
       onClick={() => setPalette(true)}
-      className="border-sidebar-border hover:bg-sidebar-accent focus-visible:ring-sidebar-ring flex h-8 items-center gap-2 rounded-md border px-2.5 text-left outline-none focus-visible:ring-3"
+      className="bg-card hover:border-input focus-visible:ring-sidebar-ring flex h-8 items-center gap-2 rounded-lg border px-2.5 text-left shadow-xs transition-colors outline-none focus-visible:ring-3"
     >
       <HugeiconsIcon icon={Search01Icon} className="size-4" />
       <span className="flex-1">Search</span>
-      <kbd className="font-sans text-xs max-md:hidden">{formatForDisplay('Mod+K')}</kbd>
+      <kbd className="bg-muted rounded px-1.5 py-0.5 font-sans text-[0.6875rem] leading-none max-md:hidden">
+        {formatForDisplay('Mod+K')}
+      </kbd>
     </button>
   )
 
   return (
-    <div className="min-h-svh md:pl-52">
+    <div className="min-h-svh md:pl-56">
       <a
         href="#main"
         className="bg-primary text-primary-foreground sr-only z-50 rounded-md px-3 py-2 focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
       >
         Skip to content
       </a>
-      <aside className="bg-sidebar text-sidebar-foreground fixed inset-y-0 left-0 z-30 hidden w-52 flex-col gap-4 p-3 md:flex">
+      <aside className="bg-sidebar text-sidebar-foreground fixed inset-y-0 left-0 z-30 hidden w-56 flex-col gap-4 border-r p-3 md:flex">
         <div className="px-2.5 pt-1.5">
           <Mark />
         </div>
@@ -204,7 +208,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <UserMenu />
         </div>
       </aside>
-      <header className="bg-sidebar text-sidebar-foreground sticky top-0 z-30 flex h-12 items-center justify-between gap-3 px-4 md:hidden">
+      <header className="bg-sidebar text-sidebar-foreground sticky top-0 z-30 flex h-12 items-center justify-between gap-3 border-b px-4 md:hidden">
         <Mark />
         <div className="flex items-center gap-1">
           {search}
@@ -215,11 +219,11 @@ export function Shell({ children }: { children: ReactNode }) {
       <main
         id="main"
         tabIndex={-1}
-        className="mx-auto w-full max-w-352 px-4 py-5 outline-none max-md:pb-20 md:px-6"
+        className="mx-auto w-full max-w-352 px-4 py-6 outline-none max-md:pb-20 md:px-8"
       >
         {children}
       </main>
-      <div className="bg-sidebar text-sidebar-foreground fixed inset-x-0 bottom-0 z-30 pb-[env(safe-area-inset-bottom)] md:hidden">
+      <div className="bg-sidebar text-sidebar-foreground fixed inset-x-0 bottom-0 z-30 border-t pb-[env(safe-area-inset-bottom)] md:hidden">
         <Navigation compact />
       </div>
       {palette && (

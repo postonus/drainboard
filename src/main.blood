@@ -1,6 +1,6 @@
 namespace drainboard
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 @derive(cli.Command)
 struct Flags {

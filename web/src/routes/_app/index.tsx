@@ -1,18 +1,34 @@
 import { useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link } from '@tanstack/react-router'
+import * as z from 'zod'
 
 import { Lane, LaneLegend } from '@/components/lane'
-import { MetricsPanel } from '@/components/metrics-panel'
+import { CHART_VIEWS, MetricsPanel, Picker, rangeOptions } from '@/components/metrics-panel'
 import { Empty, Loaded, Page, Panel, Section } from '@/components/page'
 import { rowLink } from '@/components/row-link'
 import { attentionReason } from '@/features/attention'
 import { ErrorTable } from '@/features/error-table'
-import { errorsQuery, queuesQuery, sourcesQuery, type Counts, type Queue, type Source } from '@/lib/api'
+import {
+  errorsQuery,
+  queuesQuery,
+  RANGES,
+  sourcesQuery,
+  type Counts,
+  type Queue,
+  type Source,
+} from '@/lib/api'
 import { plural } from '@/lib/format'
 
-export const Route = createFileRoute('/_app/')({ component: Overview })
+export const Route = createFileRoute('/_app/')({
+  validateSearch: z.object({
+    range: z.enum(RANGES).default('1h').catch('1h'),
+    view: z.enum(CHART_VIEWS).default('throughput').catch('throughput'),
+  }),
+  component: Overview,
+})
 
 const SHOWN = 5
+const NEWEST = 8
 const NONE: Counts = {
   waiting: 0,
   active: 0,
@@ -64,84 +80,102 @@ function SourceRow({ source, queues }: { source: Source; queues: Queue[] }) {
 }
 
 function Overview() {
+  const { range, view } = Route.useSearch()
+  const navigate = Route.useNavigate()
   const sources = useQuery(sourcesQuery)
   const queues = useQuery(queuesQuery)
   const errors = useQuery(errorsQuery({ status: 'open' }))
 
   return (
-    <Page title="Overview">
-      <div className="grid gap-6 xl:grid-cols-[2fr_1fr]">
-        <Section title="Last hour">
-          <MetricsPanel range="1h" view="throughput" />
-        </Section>
-        <Section title="Sources">
-          <Panel>
-            <Loaded query={sources} rows={3}>
-              {(list) =>
-                list.length === 0 ? (
-                  <Empty title="No sources connected">
-                    Start Drainboard with --source name=bullmq+redis://localhost:6379
-                  </Empty>
-                ) : (
-                  <ul className="divide-y">
-                    {list.map((source) => (
-                      <SourceRow
-                        key={source.name}
-                        source={source}
-                        queues={(queues.data ?? []).filter((queue) => queue.source === source.name)}
-                      />
-                    ))}
-                  </ul>
-                )
-              }
-            </Loaded>
-          </Panel>
-        </Section>
-      </div>
+    <Page
+      title="Overview"
+      actions={
+        <Picker
+          label="Time range"
+          options={rangeOptions}
+          value={range}
+          onChange={(next) =>
+            navigate({ search: (old) => ({ ...old, range: next }), replace: true, resetScroll: false })
+          }
+        />
+      }
+    >
+      <MetricsPanel
+        range={range}
+        view={view}
+        onView={(next) =>
+          navigate({ search: (old) => ({ ...old, view: next }), replace: true, resetScroll: false })
+        }
+      />
 
-      <div className="grid gap-6 xl:grid-cols-2">
-        <Section title="Queues needing attention">
-          <Panel>
-            <Loaded query={queues} rows={4}>
-              {(list) => {
-                const flagged = list
-                  .flatMap((queue) => {
-                    const reason = attentionReason(queue)
-                    return reason ? [{ queue, reason }] : []
-                  })
-                  .sort((a, b) => b.reason.rank - a.reason.rank)
-                if (flagged.length === 0) return <Empty title="Every queue is keeping up" />
-                return (
-                  <ul className="divide-y">
-                    {flagged.slice(0, SHOWN).map(({ queue, reason }) => (
-                      <li
-                        key={`${queue.source}/${queue.name}`}
-                        className="hover:bg-muted/50 relative flex flex-col gap-2 px-4 py-3"
-                      >
-                        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-                          <Link
-                            to="/queues/$source/$queue"
-                            params={{ source: queue.source, queue: queue.name }}
-                            className={rowLink}
-                          >
-                            {queue.name}
-                          </Link>
-                          <span>{reason.text}</span>
-                        </div>
-                        <Lane counts={queue.counts} />
-                      </li>
-                    ))}
-                    {flagged.length > SHOWN && (
-                      <li className="text-muted-foreground px-4 py-2 text-xs">
-                        {plural(flagged.length - SHOWN, 'more queue')} on the queues page
-                      </li>
-                    )}
-                  </ul>
-                )
-              }}
-            </Loaded>
-          </Panel>
-        </Section>
+      <div className="grid gap-6 xl:grid-cols-[2fr_3fr]">
+        <div className="flex min-w-0 flex-col gap-6">
+          <Section title="Sources">
+            <Panel>
+              <Loaded query={sources} rows={3}>
+                {(list) =>
+                  list.length === 0 ? (
+                    <Empty title="No sources connected">
+                      Start Drainboard with --source name=bullmq+redis://localhost:6379
+                    </Empty>
+                  ) : (
+                    <ul className="divide-y">
+                      {list.map((source) => (
+                        <SourceRow
+                          key={source.name}
+                          source={source}
+                          queues={(queues.data ?? []).filter((queue) => queue.source === source.name)}
+                        />
+                      ))}
+                    </ul>
+                  )
+                }
+              </Loaded>
+            </Panel>
+          </Section>
+          <Section title="Queues needing attention">
+            <Panel>
+              <Loaded query={queues} rows={4}>
+                {(list) => {
+                  const flagged = list
+                    .flatMap((queue) => {
+                      const reason = attentionReason(queue)
+                      return reason ? [{ queue, reason }] : []
+                    })
+                    .sort((a, b) => b.reason.rank - a.reason.rank)
+                  if (flagged.length === 0) return <Empty title="Every queue is keeping up" />
+                  return (
+                    <ul className="divide-y">
+                      {flagged.slice(0, SHOWN).map(({ queue, reason }) => (
+                        <li
+                          key={`${queue.source}/${queue.name}`}
+                          className="hover:bg-muted/50 relative flex flex-col gap-2 px-4 py-3"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                            <Link
+                              to="/queues/$source/$queue"
+                              params={{ source: queue.source, queue: queue.name }}
+                              className={rowLink}
+                            >
+                              {queue.name}
+                            </Link>
+                            <span className="text-destructive text-[0.8125rem]">{reason.text}</span>
+                          </div>
+                          <Lane counts={queue.counts} />
+                        </li>
+                      ))}
+                      {flagged.length > SHOWN && (
+                        <li className="text-muted-foreground px-4 py-2 text-xs">
+                          {plural(flagged.length - SHOWN, 'more queue')} on the queues page
+                        </li>
+                      )}
+                    </ul>
+                  )
+                }}
+              </Loaded>
+            </Panel>
+          </Section>
+        </div>
         <Section
           title="Newest open errors"
           action={
@@ -157,7 +191,7 @@ function Overview() {
                   <Empty title="No open errors" />
                 </Panel>
               ) : (
-                <ErrorTable groups={[...groups].sort((a, b) => b.lastAt - a.lastAt).slice(0, SHOWN)} />
+                <ErrorTable groups={[...groups].sort((a, b) => b.lastAt - a.lastAt).slice(0, NEWEST)} />
               )
             }
           </Loaded>

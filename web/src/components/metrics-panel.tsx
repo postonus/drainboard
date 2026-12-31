@@ -1,18 +1,19 @@
 import { useQuery } from '@tanstack/react-query'
 import { lazy, Suspense } from 'react'
 
-import { Empty, Loaded, Panel } from '@/components/page'
+import { Loaded, Panel } from '@/components/page'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { metricsQuery, RANGES, type Metrics, type Range } from '@/lib/api'
-import { formatCount, formatDuration } from '@/lib/format'
-import { cn } from '@/lib/utils'
+import { axisTime, formatCount, formatDuration } from '@/lib/format'
 
 import type { ChartView } from './metrics-chart'
 
 const MetricsChart = lazy(() =>
   import('./metrics-chart').then((module) => ({ default: module.MetricsChart })),
 )
+
+const MetricCard = lazy(() => import('./metric-card').then((module) => ({ default: module.MetricCard })))
 
 const VIEW_LABEL: Record<ChartView, string> = { throughput: 'Throughput', duration: 'Time', depth: 'Depth' }
 export const CHART_VIEWS = ['throughput', 'duration', 'depth'] as const satisfies readonly ChartView[]
@@ -32,8 +33,8 @@ export function Picker<T extends string>({
     <ToggleGroup
       aria-label={label}
       size="sm"
-      spacing={0}
-      variant="outline"
+      spacing={0.5}
+      className="bg-muted rounded-lg p-0.5"
       value={[value]}
       onValueChange={(next) => {
         const picked = options.find((option) => option.value === next[0])
@@ -44,7 +45,7 @@ export function Picker<T extends string>({
         <ToggleGroupItem
           key={option.value}
           value={option.value}
-          className="bg-card aria-pressed:bg-secondary"
+          className="text-muted-foreground aria-pressed:bg-card aria-pressed:text-foreground dark:aria-pressed:bg-input h-6.5 rounded-md px-2.5 aria-pressed:shadow-xs"
         >
           {option.label}
         </ToggleGroupItem>
@@ -54,64 +55,100 @@ export function Picker<T extends string>({
 }
 
 export const rangeOptions = RANGES.map((range) => ({ value: range, label: range }))
-export const viewOptions = CHART_VIEWS.map((view) => ({ value: view, label: VIEW_LABEL[view] }))
+const viewOptions = CHART_VIEWS.map((view) => ({ value: view, label: VIEW_LABEL[view] }))
 
-function Totals({ totals }: { totals: Metrics['totals'] }) {
-  const items = [
-    { label: 'Completed', value: formatCount(totals.completed) },
-    { label: 'Failed', value: formatCount(totals.failed), alarm: totals.failed > 0 },
-    { label: 'Run time p95', value: formatDuration(totals.runP95) },
-    { label: 'Wait time p95', value: formatDuration(totals.waitP95) },
-  ]
-  return (
-    <dl className="bg-border grid grid-cols-2 gap-px border-b sm:grid-cols-4">
-      {items.map((item) => (
-        <div key={item.label} className="bg-card flex flex-col gap-0.5 px-4 py-3">
-          <dt className="text-muted-foreground text-xs">{item.label}</dt>
-          <dd className={cn('num text-lg font-semibold tracking-tight', item.alarm && 'text-destructive')}>
-            {item.value}
-          </dd>
-        </div>
-      ))}
-    </dl>
-  )
+const share = (part: number, whole: number) =>
+  whole === 0 ? 'none ran' : `${((part / whole) * 100).toFixed(1)}% of jobs`
+
+function finishedSteps({ points, stepMs }: Metrics) {
+  const last = points.at(-1)
+  return last && last.at + stepMs > Date.now() ? points.slice(0, -1) : points
 }
 
-const hasData = ({ points }: Metrics, view: ChartView) =>
-  view === 'depth'
-    ? points.length > 1
-    : points.length > 1 && points.some((point) => point.completed + point.failed > 0)
+function Headlines({ metrics, points }: { metrics: Metrics; points: Metrics['points'] }) {
+  const { completed, failed, runP95, waitP95 } = metrics.totals
+  const minutes = (metrics.points.length * metrics.stepMs) / 60_000
+  const time = axisTime(points)
+  const series = (key: 'completed' | 'failed' | 'runP95' | 'waitP95') =>
+    points.flatMap((point) => {
+      const value = point[key]
+      return value === null ? [] : [{ at: point.at, value }]
+    })
+  return (
+    <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <MetricCard
+        label="Completed"
+        value={formatCount(completed)}
+        note={`${formatCount(Math.round(completed / Math.max(minutes, 1)))} a minute`}
+        color="var(--state-active)"
+        points={series('completed')}
+        format={formatCount}
+        time={time}
+      />
+      <MetricCard
+        label="Failed"
+        value={formatCount(failed)}
+        note={share(failed, completed + failed)}
+        color="var(--state-failed)"
+        alarm={failed > 0}
+        points={series('failed')}
+        format={formatCount}
+        time={time}
+      />
+      <MetricCard
+        label="Run time"
+        value={formatDuration(runP95)}
+        note="p95"
+        color="var(--chart-3)"
+        points={series('runP95')}
+        format={formatDuration}
+        time={time}
+      />
+      <MetricCard
+        label="Wait time"
+        value={formatDuration(waitP95)}
+        note="p95"
+        color="var(--chart-5)"
+        points={series('waitP95')}
+        format={formatDuration}
+        time={time}
+      />
+    </div>
+  )
+}
 
 export function MetricsPanel({
   range,
   view,
+  onView,
   source,
   queue,
 }: {
   range: Range
   view: ChartView
+  onView: (view: ChartView) => void
   source?: string
   queue?: string
 }) {
   const query = useQuery(metricsQuery(range, source, queue))
   return (
-    <Panel>
-      <Loaded query={query}>
-        {(metrics) => (
-          <>
-            <Totals totals={metrics.totals} />
-            <div className="p-4">
-              {!hasData(metrics, view) ? (
-                <Empty title="No job ran in this time range" />
-              ) : (
-                <Suspense fallback={<Skeleton className="h-60" />}>
-                  <MetricsChart metrics={metrics} view={view} />
-                </Suspense>
-              )}
+    <Loaded query={query}>
+      {(metrics) => {
+        const points = finishedSteps(metrics)
+        return (
+          <Suspense fallback={<Skeleton className="h-120 rounded-xl" />}>
+            <div className="flex flex-col gap-3">
+              <Headlines metrics={metrics} points={points} />
+              <Panel className="relative p-4">
+                <div className="mb-3 flex sm:absolute sm:top-3 sm:right-3 sm:mb-0">
+                  <Picker label="Chart" options={viewOptions} value={view} onChange={onView} />
+                </div>
+                <MetricsChart points={points} view={view} />
+              </Panel>
             </div>
-          </>
-        )}
-      </Loaded>
-    </Panel>
+          </Suspense>
+        )
+      }}
+    </Loaded>
   )
 }

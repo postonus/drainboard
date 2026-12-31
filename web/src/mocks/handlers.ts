@@ -64,7 +64,7 @@ export function createHandlers(scenario: Scenario): HttpHandler[] {
     setupRequired: scenario.setup,
     actions: scenario.actions,
     demo: true,
-    version: '0.1.0',
+    version: '0.1.1',
   }
 
   const findQueue = (source: unknown, name: unknown) =>

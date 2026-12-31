@@ -59,7 +59,7 @@ function LoginPage() {
 
   return (
     <main className="bg-sidebar grid min-h-svh place-items-center p-4">
-      <div className="bg-card w-full max-w-sm rounded-xl p-6">
+      <div className="bg-card w-full max-w-sm rounded-2xl border p-6 shadow-sm">
         <h1 className="mb-5 text-xl font-semibold tracking-tight">
           {setupRequired ? 'Set up Drainboard' : 'Sign in to Drainboard'}
         </h1>

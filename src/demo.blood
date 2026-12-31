@@ -37,7 +37,7 @@ fn shapes() -> Vec<Shape> {
         },
         Shape {
             queue: "image-resize", names: ["thumbnail", "hero"], data: "{\"assetId\":\"asset_SERIAL\",\"width\":1600,\"format\":\"avif\"}",
-            per_minute: 26, run_ms: 3800, workers: 2, fail_percent: 5,
+            per_minute: 26, run_ms: 3800, workers: 3, fail_percent: 5,
             errors: ["Input buffer contains unsupported image format"],
             stack: "    at Sharp.toBuffer (/app/node_modules/sharp/lib/output.js:163:17)\n    at resize (/app/src/jobs/images.ts:54:22)",
         },
@@ -63,8 +63,8 @@ fn shapes() -> Vec<Shape> {
 }
 
 pub fn Board.new(now: i64) -> Board {
-    let b = Board { shapes: shapes(), jobs: [], due: [], paused: [], log: [], dropped: 0, clock: now - 600_000, seed: 0x9e37_79b9_7f4a_7c15, serial: 1000 }
-    b.backfill(now)
+    let b = Board { shapes: shapes(), jobs: [], due: [], paused: [], log: [], dropped: 0, clock: (now - 600_000) / 60_000 * 60_000, seed: 0x9e37_79b9_7f4a_7c15, serial: 1000 }
+    b.backfill()
     b.advance(now)
     b
 }
@@ -77,29 +77,30 @@ fn Board.roll(mut b: Board, below: i64) -> i64 {
     ((b.seed >> 1) % std.num.max(below, 1).to_u64()).to_i64()
 }
 
-fn Board.backfill(mut b: Board, now: i64) {
-    let at = now - DAY_MS
-    while at < now - 600_000 {
+fn Board.backfill(mut b: Board) {
+    let minutes = (DAY_MS - 600_000) / 60_000
+    let start = b.clock - minutes * 60_000
+    for m in 0..minutes {
+        let at = start + m * 60_000
+        let turn = m % 180
+        let busy = 80 + (if turn < 90 { turn } else { 180 - turn }) / 3
         for i in 0..b.shapes.len() {
-            let hour = (at / 3_600_000) % 24
-            let busy = 40 + 5 * (if hour < 12 { hour } else { 24 - hour })
-            let total = b.shapes[i].per_minute * 5 * busy / 100 + b.roll(4)
-            let failed = total * b.shapes[i].fail_percent / 100 + (if b.roll(100) < b.shapes[i].fail_percent * 3 { 1 } else { 0 })
-            for part in [0i64, 1, 2, 3] {
-                let run = b.shapes[i].run_ms * (55 + b.roll(110)) / 100
-                let wait = 40 + b.roll(900)
-                b.log.push(drainboard.Event { queue: b.shapes[i].queue.clone(), kind: .Completed, at: at + part * 60_000, count: std.num.max((total - failed) / 4, 1), run_ms: .Some(run), wait_ms: .Some(wait) })
+            let outage = b.shapes[i].queue == "webhooks" && minutes - m > 22 && minutes - m < 31
+            let total = (b.shapes[i].per_minute * (busy - 6 + b.roll(13)) + b.roll(100)) / 100
+            let failed = (total * (if outage { 45 } else { b.shapes[i].fail_percent }) + b.roll(100)) / 100
+            let run = b.shapes[i].run_ms * (80 + b.roll(50)) / 100
+            if total > failed {
+                b.log.push(drainboard.Event { queue: b.shapes[i].queue.clone(), kind: .Completed, at: at, count: total - failed, run_ms: .Some(run), wait_ms: .Some(300 + b.roll(500)) })
             }
             if failed > 0 {
                 let e = b.failure(i, b.serial)
                 b.serial += 1
                 b.log.push(drainboard.Event {
-                    queue: b.shapes[i].queue.clone(), kind: .Failed, at: at + 200_000, job_id: "${b.serial}", name: b.shapes[i].names[0].clone(), count: failed,
-                    run_ms: .Some(b.shapes[i].run_ms), wait_ms: .Some(90), message: e, stack: "Error: $e\n${b.shapes[i].stack}",
+                    queue: b.shapes[i].queue.clone(), kind: .Failed, at: at + 20_000, job_id: "${b.serial}", name: b.shapes[i].names[0].clone(), count: failed,
+                    run_ms: .Some(run), wait_ms: .Some(90), message: e, stack: "Error: $e\n${b.shapes[i].stack}",
                 })
             }
         }
-        at += 300_000
     }
 }
 

@@ -8,21 +8,21 @@
 @theme {
   --font-sans: 'Hanken Grotesk Variable', sans-serif;
   --font-mono: 'JetBrains Mono Variable', monospace;
-  --color-fd-background: #f1f4f4;
-  --color-fd-foreground: #15232b;
-  --color-fd-card: #fbfcfc;
+  --color-fd-background: #f7f8f9;
+  --color-fd-foreground: #14171b;
+  --color-fd-card: #ffffff;
   --color-fd-popover: #ffffff;
-  --color-fd-primary: #1b4166;
+  --color-fd-primary: #1b1f24;
   --color-fd-primary-foreground: #ffffff;
 }
 
 .dark {
-  --color-fd-background: #0f1417;
-  --color-fd-foreground: #e6ecee;
-  --color-fd-card: #151b1e;
-  --color-fd-popover: #1a2125;
-  --color-fd-primary: #8fc1ee;
-  --color-fd-primary-foreground: #0d1b28;
+  --color-fd-background: #0b0c0e;
+  --color-fd-foreground: #eceef1;
+  --color-fd-card: #121417;
+  --color-fd-popover: #191c20;
+  --color-fd-primary: #eceef1;
+  --color-fd-primary-foreground: #121417;
 }
 
 html {

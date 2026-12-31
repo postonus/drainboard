@@ -18,9 +18,9 @@ export function Page({
   children: ReactNode
 }) {
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex flex-col gap-6">
       <header className="flex min-h-8 flex-wrap items-center justify-between gap-3">
-        <h1 className="min-w-0 text-xl font-semibold tracking-tight text-balance [overflow-wrap:anywhere]">
+        <h1 className="min-w-0 text-2xl font-semibold tracking-tight text-balance [overflow-wrap:anywhere]">
           {title}
         </h1>
         {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
@@ -40,9 +40,9 @@ export function Section({
   children: ReactNode
 }) {
   return (
-    <section className="flex min-w-0 flex-col gap-2">
+    <section className="flex min-w-0 flex-col gap-3">
       <div className="flex min-h-7 items-center justify-between gap-3">
-        <h2 className="font-semibold">{title}</h2>
+        <h2 className="text-[0.9375rem] font-semibold tracking-tight">{title}</h2>
         {action}
       </div>
       {children}
@@ -68,7 +68,7 @@ export function Topic({
 }
 
 export function Panel({ className, children }: { className?: string; children: ReactNode }) {
-  return <div className={cn('overflow-clip rounded-lg border bg-card', className)}>{children}</div>
+  return <div className={cn('overflow-clip rounded-xl border bg-card shadow-xs', className)}>{children}</div>
 }
 
 export function Empty({
