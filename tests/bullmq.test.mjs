@@ -47,6 +47,7 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
     assert.equal(found.total, 1)
     const broken = await api.get(`/jobs/main/mail/${found.jobs[0].id}`)
     assert.equal(broken.data.apiKey, '[redacted]')
+    assert.equal((await api.get(`/queues/main/mail/jobs?state=failed&search=${encodeURIComponent('key-3')}`)).total, 0)
     assert.equal(broken.error, 'Mailbox 3 is full')
     assert.match(broken.failures[0].stack, /bullmq\.test\.mjs/)
 
@@ -71,6 +72,31 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
 
     assert.equal((await api.act('main', { type: 'retry_all', queue: 'mail' })).affected, 5)
     await until('every retried job to run', () => seen.filter((job) => job.name === 'send').length === 6)
+
+    const twice = await api.act('main', { type: 'retry', queue: 'mail', ids: [broken.id] })
+    assert.deepEqual([twice.affected, twice.errors.length], [0, 1])
+
+    const people = [{ user: 'alice', token: 'tok-alice' }, { user: 'bob', token: 'tok-bob' }]
+    const deep = `${'['.repeat(130)}{"password":"buried"}${']'.repeat(130)}`
+    const held = await queue.add('held', { people, text: '{"password":"inside"}' }, { delay: 3_600_000 })
+    const buried = await queue.add('buried', {}, { delay: 3_600_000 })
+    await connection.hset(`${prefix}:mail:${buried.id}`, 'data', deep, 'delay', '9223372036854775807')
+    const shown = (await api.get('/queues/main/mail/jobs?state=delayed&limit=50')).jobs
+    assert.doesNotMatch(JSON.stringify(shown), /tok-|buried"}|inside/)
+    const hidden = shown.find((job) => job.id === held.id).data
+    await assert.rejects(api.act('main', { type: 'edit', queue: 'mail', ids: [held.id], data: { ...hidden, people: hidden.people.slice(1) } }), /real values/)
+    assert.equal((await api.act('main', { type: 'edit', queue: 'mail', ids: [held.id], data: { ...hidden, note: 1 } })).affected, 1)
+    assert.deepEqual((await queue.getJob(held.id)).data, { people, text: '{"password":"inside"}', note: 1 })
+
+    const flow = new bull.FlowProducer({ connection, prefix })
+    const family = await flow.add({ name: 'parent', queueName: 'mail', children: [{ name: 'child', queueName: 'other' }] })
+    const other = new bull.Queue('other', { connection, prefix })
+    const removed = await api.act('main', { type: 'remove', queue: 'mail', ids: [family.job.id, held.id, buried.id, 'meta', 'repeat:nightly'] })
+    assert.deepEqual([removed.affected, removed.errors.map((error) => error.id)], [3, ['meta', 'repeat:nightly']])
+    assert.equal(await other.getWaitingCount(), 1)
+    await flow.close()
+    await other.close()
+    await connection.hset(Buffer.from([...Buffer.from(`${prefix}:`), 0xff, ...Buffer.from(':meta')]), 'version', 'x')
 
     const [delayed] = (await api.get('/queues/main/mail/jobs?state=delayed&search=later')).jobs
     await api.act('main', { type: 'promote', queue: 'mail', ids: [delayed.id] })

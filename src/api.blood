@@ -232,7 +232,7 @@ fn part(req: http.Request, i: u64) -> str {
     out
 }
 
-fn number(text: str, otherwise: i64) -> i64 { std.num.parse_i64(text) ?? otherwise }
+fn number(text: str, otherwise: i64) -> i64 { drainboard.sane(std.num.parse_i64(text) ?? otherwise) }
 
 pub fn source_named(settings: Settings, name: str) -> u64 fails { drainboard.Fault } {
     for i in 0..settings.sources.len() { if settings.sources[i].name == name { return i } }
@@ -268,7 +268,9 @@ pub fn queues(source: str) -> Vec<QueueView> needs { drainboard.Live } {
 }
 
 pub fn jobs(settings: Settings, source: str, q: drainboard.JobQuery) -> drainboard.JobPage needs { drainboard.Reach } fails { drainboard.Fault } {
-    let page = settings.sources[source_named(settings, source)?].jobs(q)?
+    let wanted = q.clone()
+    wanted.redact = settings.redact.clone()
+    let page = settings.sources[source_named(settings, source)?].jobs(wanted)?
     page.jobs = [cleaned(settings, j) for j in page.jobs]
     page
 }
@@ -314,19 +316,26 @@ pub fn act(settings: Settings, who: Person, source: str, asked: drainboard.Actio
     if asked.ids.len() > 1000 { fail drainboard.fault(.Invalid, "Send at most 1000 ids at a time") }
     if asked.queue.is_empty() { fail drainboard.fault(.Invalid, "queue is required") }
     let a = asked.clone()
+    a.delay_ms = std.num.clamp(asked.delay_ms, 0, 10 * 365 * 86_400_000)
+    a.priority = drainboard.sane(asked.priority)
+    a.attempts = drainboard.sane(asked.attempts)
     if a.kind is .Edit | .Enqueue {
         if (try std.json.Value.parse(a.data)).is_err() { fail drainboard.fault(.Invalid, "data must be JSON") }
     }
     if a.kind is .Clean && a.state is .None { fail drainboard.fault(.Invalid, "state is required, because clean deletes jobs for good") }
     if a.kind is .Enqueue {
         if a.name.is_empty() { fail drainboard.fault(.Invalid, "name is required") }
-        a.data = drainboard.redact.restore(a.data, "null")?
+        a.data = drainboard.redact.restore(a.data, "null", settings.redact)?
     }
     if a.kind is .Edit {
         if a.ids.len() != 1 { fail drainboard.fault(.Invalid, "Edit one job at a time") }
-        a.data = drainboard.redact.restore(a.data, settings.sources[at].job(a.queue, a.ids[0])?.data)?
+        a.data = drainboard.redact.restore(a.data, settings.sources[at].job(a.queue, a.ids[0])?.data, settings.redact)?
     }
-    let result = settings.sources[at].act(a)?
+    let result = settings.sources[at].act(a) catch { f => {
+        drainboard.store.note(who.name, verb(a.kind), "$source/${a.queue}", "Stopped early: ${f.message}", drainboard.now_ms()) catch { e => fail broken(e) }
+        refresh(settings, at)
+        fail f
+    } }
     let detail = if a.ids.is_empty() { "${result.affected} changed" } else { "${result.affected} of ${a.ids.len()}: ${std.text.join(a.ids.slice(0, std.num.min(a.ids.len(), 20)), ", ")}" }
     drainboard.store.note(who.name, verb(a.kind), "$source/${a.queue}", detail, drainboard.now_ms()) catch { e => fail broken(e) }
     refresh(settings, at)
@@ -377,11 +386,14 @@ fn setup(settings: Settings, req: http.Request) -> http.Response needs { Needs }
     start_session(settings, req, made.id, Person { name: made.name.clone(), role: .Admin })?
 }
 
+fn name_slot(name: str) -> str { drainboard.cut(digest(std.text.ascii_lower_str(name)), 0, 3) }
+
 fn login(settings: Settings, req: http.Request) -> http.Response needs { Needs } fails { drainboard.Fault } {
     let asked = body<Login>(req)?
-    if !drainboard.Live.may_try(std.text.ascii_lower_str(asked.name), drainboard.now_ms()) { fail drainboard.fault(.RateLimited, "Too many tries. Wait five minutes") }
+    if asked.name.len() > 64 || asked.password.len() > 256 { fail drainboard.fault(.Unauthenticated, "That name and password do not match") }
+    if !drainboard.Live.may_try(name_slot(asked.name), drainboard.now_ms()) { fail drainboard.fault(.RateLimited, "Too many tries. Wait five minutes") }
     let found = drainboard.store.secret(asked.name) catch { e => fail broken(e) }
-    let stored = if found is .Some(s) { s.password.clone() } else { "00.00" }
+    let stored = if found is .Some(s) { s.password.clone() } else { "00000000000000000000000000000000.0" }
     let fits = password_fits(asked.password, stored)?
     let .Some(account) = found else { fail drainboard.fault(.Unauthenticated, "That name and password do not match") }
     if !fits { fail drainboard.fault(.Unauthenticated, "That name and password do not match") }

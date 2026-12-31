@@ -1,6 +1,7 @@
 import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query'
 import createClient from 'openapi-fetch'
 
+import { fetchExact } from './exact-json'
 import type { components, paths } from './schema.gen'
 
 type Schemas = components['schemas']
@@ -30,7 +31,7 @@ export type Range = (typeof RANGES)[number]
 
 export const api = createClient<paths>({
   baseUrl: new URL('/api/v1', window.location.origin).href,
-  fetch: (request) => globalThis.fetch(request),
+  fetch: fetchExact,
 })
 
 export class ApiError extends Error {

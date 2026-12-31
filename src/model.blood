@@ -39,6 +39,13 @@ pub struct Counts {
     pub cancelled: i64 = 0,
 }
 
+pub fn Counts.sane(c: Counts) -> Counts {
+    Counts {
+        waiting: sane(c.waiting), active: sane(c.active), delayed: sane(c.delayed), retrying: sane(c.retrying),
+        blocked: sane(c.blocked), completed: sane(c.completed), failed: sane(c.failed), cancelled: sane(c.cancelled),
+    }
+}
+
 pub fn Counts.of(c: Counts, state: State) -> i64 {
     match state {
         .Waiting => c.waiting
@@ -93,10 +100,27 @@ pub struct Job {
     pub children: Vec<Ref> = [],
 }
 
-pub struct JobQuery { pub queue: str, pub state: State, pub search: str, pub offset: i64, pub limit: i64 }
+pub struct JobQuery { pub queue: str, pub state: State, pub search: str, pub offset: i64, pub limit: i64, pub redact: Vec<str> = [] }
 
 @derive(Eq, Show, std.Json)
 pub struct JobPage { pub jobs: Vec<Job>, pub total: i64, pub scanned: i64, pub more: bool }
+
+pub fn JobPage.sift(mut page: JobPage, q: JobQuery, batch: Vec<Job>) {
+    for job in batch {
+        if !matches(job, q) { continue }
+        if page.total >= q.offset && page.total < q.offset + q.limit { page.jobs.push(job.clone()) }
+        page.total += 1
+    }
+    page.more = q.offset + q.limit < page.total
+}
+
+pub fn matches(job: Job, q: JobQuery) -> bool {
+    let needle = std.text.ascii_lower_str(q.search)
+    for text in [job.id.clone(), job.name.clone(), job.error.clone(), drainboard.redact.text(job.data, q.redact)] {
+        if std.text.ascii_lower_str(text).contains(needle) { return true }
+    }
+    false
+}
 
 @derive(Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -159,6 +183,10 @@ pub fn json_or_text(text: str) -> str {
     if text.is_empty() { return "null" }
     if (try std.json.Value.parse(text)).is_ok() { text.clone() } else { std.json.encode(text.clone()) }
 }
+
+const LARGEST: i64 = 9_007_199_254_740_991
+
+pub fn sane(n: i64) -> i64 { std.num.clamp(n, -LARGEST, LARGEST) }
 
 pub fn cut(text: str, from: u64, to: u64) -> str { text[from..to].clone() }
 

@@ -81,7 +81,6 @@ pub layer LiveOf(names: Vec<str>, code: str): Live {
     fn take_code() { held.with { mut s => s.code = "" } }
     fn may_try(who: str, now: i64) -> bool {
         held.with { mut s =>
-            if s.tries.len() > 10_000 { s.tries = Map.new() }
             let t = s.tries.lookup(who) ?? Tries { since: now, count: 0 }
             if now - t.since > ATTEMPT_WINDOW { t = Tries { since: now, count: 0 } }
             t.count += 1

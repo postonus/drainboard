@@ -13,14 +13,14 @@ const fakeSource = async (t) => {
   const routes = {
     '/info': { kind: 'custom', version: '1', states: ['waiting'], actions: ['remove'], schedules: false, note: '' },
     '/queues': [{ name: job.queue, paused: false, counts, oldestWaiting: 1 }],
-    '/events': { events: [], cursor: '1' },
+    '/events': { events: Array.from({ length: 3 }, () => ({ queue: job.queue, kind: 'failed', at: 9e18, count: 9e18, runMs: 9e18, message: 'huge' })), cursor: '1' },
   }
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://x')
     let body = ''
     req.on('data', (chunk) => (body += chunk))
     req.on('end', () => {
-      if (req.headers.authorization !== 'Bearer s3cret') return res.writeHead(401).end()
+      if (req.headers.authorization !== 'Bearer s3/cr+et=') return res.writeHead(401).end()
       const answer = req.method === 'POST' ? (actions.push(JSON.parse(body)), { affected: 1, ids: [], errors: [] })
         : (routes[url.pathname] ?? (url.pathname.endsWith('/jobs') ? { jobs: [job], total: 1, scanned: 0, more: false } : job))
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer))
@@ -28,7 +28,7 @@ const fakeSource = async (t) => {
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   t.after(() => server.close())
-  return { url: `http://:s3cret@127.0.0.1:${server.address().port}`, actions, job }
+  return { url: `http://:s3/cr+et=@127.0.0.1:${server.address().port}`, actions, job }
 }
 
 test('roles, sign-in and read-only mode hold for a source that speaks the HTTP protocol', async (t) => {
@@ -63,6 +63,8 @@ test('roles, sign-in and read-only mode hold for a source that speaks the HTTP p
   assert.equal(signedIn.body.user.role, 'viewer')
   assert.equal((await call('DELETE', `/users/${bob.id}`, { cookie: server.cookie })).status, 204)
   assert.deepEqual(await code('GET', '/queues', { cookie: signedIn.cookie }), [401, 'unauthenticated'])
+  assert.deepEqual(await code('POST', '/login', { body: { name: 'nobody', password: 'wrong password' } }), [401, 'unauthenticated'])
+  assert.deepEqual(await code('POST', '/login', { body: { name: 'x'.repeat(500_000), password: 'wrong password' } }), [401, 'unauthenticated'])
   for (let n = 0; n < 10; n++) await call('POST', '/login', { body: { name: 'Ada', password: 'wrong password' } })
   assert.deepEqual(await code('POST', '/login', { body: { name: 'Ada', password: 'wrong password' } }), [429, 'rate_limited'])
 
@@ -77,6 +79,7 @@ test('the demo runs without sign-in and its jobs react to actions', async (t) =>
   const api = as(server)
   await until('demo queues', async () => (await api.get('/queues')).length === 5)
   const failed = await api.get('/queues/demo/webhooks/jobs?state=failed&limit=1')
+  assert.deepEqual((await api.get('/queues/demo/webhooks/jobs?state=failed&offset=9223372036854775807')).jobs, [])
   assert.equal((await api.act('demo', { type: 'retry', queue: 'webhooks', ids: [failed.jobs[0].id] })).affected, 1)
   await assert.rejects(api.act('demo', { type: 'clean', queue: 'webhooks' }), /state is required/)
   assert.ok((await api.get('/errors')).length > 3)

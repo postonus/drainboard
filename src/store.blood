@@ -176,10 +176,20 @@ pub fn cursor(source: str) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT value FROM cursor WHERE source = $source".scalar_opt<str>()? ?? ""
 }
 
+fn plausible(e: drainboard.Event, now: i64) -> drainboard.Event {
+    let out = e.clone()
+    out.at = std.num.clamp(e.at, 0, now)
+    out.count = std.num.clamp(e.count, 0, 100_000)
+    if e.run_ms is .Some(ms) { out.run_ms = .Some(std.num.max(ms, 0)) }
+    if e.wait_ms is .Some(ms) { out.wait_ms = .Some(std.num.max(ms, 0)) }
+    out
+}
+
 fn record_all(source: str, batch: drainboard.Events, queues: Vec<drainboard.QueueNow>, now: i64) needs { sql.Db } fails { sql.Error } {
     let steps = edges()
+    let events = [plausible(e, now) for e in batch.events]
     for step in [MINUTE, HOUR] {
-        for t in tallies(batch.events, step, steps) { save(source, step, t)? }
+        for t in tallies(events, step, steps) { save(source, step, t)? }
         let at = now - now % step
         for q in queues {
             let _ = sql"""
@@ -189,7 +199,7 @@ fn record_all(source: str, batch: drainboard.Events, queues: Vec<drainboard.Queu
             """.exec()?
         }
     }
-    for e in batch.events { if e.kind is .Failed { note_failure(source, e)? } }
+    for e in events { if e.kind is .Failed { note_failure(source, e)? } }
     let _ = sql"INSERT INTO cursor(source, value) VALUES($source, ${batch.cursor}) ON CONFLICT(source) DO UPDATE SET value = excluded.value".exec()?
 }
 

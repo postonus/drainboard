@@ -24,6 +24,14 @@ Blood's database handle cannot be shared between threads. Requests run on worker
 
 People need to fix a payload without seeing its secrets. When an edit still says `[redacted]`, the server puts the stored value back.
 
+## Numbers from outside are clamped
+
+Blood stops the whole process when an integer overflows. Every number from a request, a queue or a source goes through `drainboard.sane` or a tighter limit before any arithmetic.
+
+## Sign-in tries are counted per name
+
+The HTTP library does not tell us the client's address, so tries are counted per name, in 4,096 fixed slots. Memory stays flat and nothing is ever evicted. The cost is that a stranger can keep a name locked out.
+
 ## Agents get a token, never a cookie
 
 `/mcp` accepts only bearer tokens, so a web page cannot use somebody's sign-in to reach it.

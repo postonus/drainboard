@@ -276,7 +276,7 @@ function JobActions({ source, job, onRemoved }: { source: string; job: Job; onRe
             onClick={() =>
               setConfirming({
                 title: 'Remove this job?',
-                body: `${job.name} is deleted from ${job.queue} with its payload and logs. This cannot be undone.`,
+                body: `${job.name} is deleted from ${job.queue} with its payload and logs. Jobs it started stay in their queues. This cannot be undone.`,
                 confirm: 'Remove job',
                 run: () => act('remove', onRemoved),
               })

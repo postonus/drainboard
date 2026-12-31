@@ -20,7 +20,7 @@ pub fn Source.parse(text: str) -> Source fails { Fault } {
     } else if url.starts_with("pgboss+") {
         .PgBoss(drainboard.pgboss.Config.from_url(cut(url, 7, url.len())))
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        .Remote(drainboard.remote.Config.from_url(url))
+        .Remote(drainboard.remote.Config.from_url(url)?)
     } else {
         fail fault(.Invalid, "Source $name needs a URL that starts with bullmq+redis://, bullmq+rediss://, pgboss+postgres://, http:// or https://")
     }

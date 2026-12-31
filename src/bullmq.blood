@@ -1,6 +1,6 @@
 namespace drainboard.bullmq
 
-const SEARCH_LIMIT: i64 = 2000
+pub const SEARCH_LIMIT: i64 = 2000
 const EVENT_BATCH: u64 = 1000
 const JOB_FIELDS: [str; 14] = ["name", "data", "opts", "timestamp", "delay", "priority", "processedOn", "finishedOn", "failedReason", "atm", "attemptsMade", "pb", "parent", "stc"]
 
@@ -57,16 +57,16 @@ fn text_of(v: redis.Value) -> str {
         .Bulk(b) => b.to_str() ?? ""
         .SimpleString(s) => s.clone()
         .Int(n) => "$n"
-        .Double(d) => "${d.to_i64()}"
+        .Double(_) => "${int_of(v)}"
         _ => ""
     }
 }
 
 fn int_of(v: redis.Value) -> i64 {
     match v {
-        .Int(n) => n
-        .Double(d) => d.to_i64()
-        _ => std.num.parse_i64(text_of(v)) ?? 0
+        .Int(n) => drainboard.sane(n)
+        .Double(d) => if d > -9.0e15 && d < 9.0e15 { d.to_i64() } else { 0 }
+        _ => number(text_of(v))
     }
 }
 
@@ -101,11 +101,11 @@ fn pick(fields: Vec<(str, str)>, key: str) -> str {
 }
 
 fn when(text: str) -> Option<i64> {
-    let n = std.num.parse_i64(text) ?? 0
+    let n = number(text)
     if n > 0 { .Some(n) } else { .None }
 }
 
-fn number(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+fn number(text: str) -> i64 { drainboard.sane(std.num.parse_i64(text) ?? 0) }
 
 fn version_of(raw: str) -> str {
     let at = raw.find(":") ?? return ""
@@ -133,6 +133,7 @@ pub fn discover(config: Config) -> Vec<str> needs { drainboard.Wire, tls.Tls } f
                 cursor = text_of(parts[0])
                 let keys = texts_of(parts[1])
                 for key in keys {
+                    if !key.starts_with(head) || !key.ends_with(":meta") || key.len() <= head.len() + 5 { continue }
                     let name = drainboard.cut(key, head.len(), key.len() - 5)
                     if !name.contains(":") && !names.contains(name) { names.push(name) }
                 }
@@ -256,7 +257,7 @@ fn ids_in(mut c: redis.Client, base: str, state: drainboard.State, offset: i64, 
 fn attempts_allowed(opts: str) -> i64 {
     let root = std.json.Value.parse(opts) catch { std.json.Bad { .. } => return 1 }
     let .Some(n) = root.get_view("attempts") else { return 1 }
-    std.num.max(n.as_i64() ?? 1, 1)
+    std.num.max(drainboard.sane(n.as_i64() ?? 1), 1)
 }
 
 fn parent_of(raw: str) -> Option<drainboard.Ref> {
@@ -312,10 +313,6 @@ fn load(mut c: redis.Client, base: str, queue: str, state: drainboard.State, ids
     out
 }
 
-pub fn matches(job: drainboard.Job, needle: str) -> bool {
-    std.text.ascii_lower_str(job.name).contains(needle) || job.id.contains(needle) || std.text.ascii_lower_str(job.data).contains(needle) || std.text.ascii_lower_str(job.error).contains(needle)
-}
-
 pub fn jobs(config: Config, q: drainboard.JobQuery) -> drainboard.JobPage needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
     let c = open(config)?
     defer c.close()
@@ -325,21 +322,14 @@ pub fn jobs(config: Config, q: drainboard.JobQuery) -> drainboard.JobPage needs 
         let ids = ids_in(mut c, base, q.state, q.offset, q.limit)?
         return drainboard.JobPage { jobs: load(mut c, base, q.queue, q.state, ids)?, total: total, scanned: 0, more: q.offset + q.limit < total }
     }
-    let needle = std.text.ascii_lower_str(q.search)
-    let found: Vec<drainboard.Job> = []
-    let hits: i64 = 0
-    let scanned: i64 = 0
-    while scanned < std.num.min(total, SEARCH_LIMIT) {
-        let ids = ids_in(mut c, base, q.state, scanned, 200)?
+    let page = drainboard.JobPage { jobs: [], total: 0, scanned: 0, more: false }
+    while page.scanned < std.num.min(total, SEARCH_LIMIT) {
+        let ids = ids_in(mut c, base, q.state, page.scanned, 200)?
         if ids.is_empty() { break }
-        for job in move load(mut c, base, q.queue, q.state, ids)? {
-            if !matches(job, needle) { continue }
-            if hits >= q.offset && hits < q.offset + q.limit { found.push(job) }
-            hits += 1
-        }
-        scanned += 200
+        page.sift(q, load(mut c, base, q.queue, q.state, ids)?)
+        page.scanned = std.num.min(page.scanned + 200, total)
     }
-    drainboard.JobPage { jobs: found, total: hits, scanned: std.num.min(scanned, total), more: q.offset + q.limit < hits }
+    page
 }
 
 fn count(mut c: redis.Client, base: str, state: drainboard.State) -> i64 needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
@@ -564,14 +554,12 @@ fn refused(code: i64, id: str) -> drainboard.Fault {
 
 fn retry(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
     let state = state_of(mut c, s.base, id)?
-    if !(state is .Failed | .Completed) { fail refused(-3, id) }
-    let name = if state is .Failed { "failed" } else { "completed" }
+    if !(state is .Failed) { fail refused(-3, id) }
     let middle: Vec<str> = if s.v6 { [s.key("active"), s.key("marker"), s.key("prioritized"), s.key("pc")] } else { [s.key("paused"), s.key("active"), s.key("marker")] }
-    let keys: Vec<str> = [s.key(id), s.key("events"), s.key(name), s.key("wait"), s.key("meta")]
+    let keys: Vec<str> = [s.key(id), s.key("events"), s.key("failed"), s.key("wait"), s.key("meta")]
     for k in move middle { keys.push(k) }
     let script = if s.v6 { drainboard.lua.REPROCESS_JOB_V6 } else { drainboard.lua.REPROCESS_JOB_V5 }
-    let field = if state is .Failed { "failedReason" } else { "returnvalue" }
-    let code = int_of(run(mut c, script, keys, [.Str(id.clone()), .Str("LPUSH"), .Str(field), .Str(name), .Str("1"), .Str("1")])?)
+    let code = int_of(run(mut c, script, keys, [.Str(id.clone()), .Str("LPUSH"), .Str("failedReason"), .Str("failed"), .Str("1"), .Str("1")])?)
     if code != 1 { fail refused(code, id) }
 }
 
@@ -584,7 +572,7 @@ fn promote(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tl
 
 fn remove(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
     let script = if s.v6 { drainboard.lua.REMOVE_JOB_V6 } else { drainboard.lua.REMOVE_JOB_V5 }
-    let code = int_of(run(mut c, script, [s.key(id), s.key("repeat")], [.Str(id.clone()), .Str("1"), .Str(s.key(""))])?)
+    let code = int_of(run(mut c, script, [s.key(id), s.key("repeat")], [.Str(id.clone()), .Str("0"), .Str(s.key(""))])?)
     if code == 0 { fail refused(-2, id) }
     if code < 0 { fail refused(code, id) }
 }
@@ -697,6 +685,7 @@ fn each(mut c: redis.Client, s: Scripts, a: drainboard.Action) -> drainboard.Act
     let out = drainboard.ActionResult {}
     for id in a.ids {
         let done = try {
+            if !(a.kind is .RemoveSchedule) && int_of(command(mut c, ["HEXISTS", s.key(id), "timestamp"])?) == 0 { fail refused(-1, id) }
             match a.kind {
                 .Retry => retry(mut c, s, id)?
                 .Promote => promote(mut c, s, id)?

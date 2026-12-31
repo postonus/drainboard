@@ -9,7 +9,7 @@ If Drainboard does not speak your queue's language, put a small endpoint in fron
 drainboard --source media=https://:your-token@jobs.internal/drainboard
 ```
 
-The part before `@` is sent as `Authorization: Bearer your-token`.
+The part between `:` and `@` is sent as `Authorization: Bearer your-token`. Write an `@` in the path as `%40`.
 
 ## Requests to answer
 
@@ -77,8 +77,10 @@ Drainboard asks every two seconds and sends back the cursor from your last answe
 }
 ```
 
-`kind` is `completed`, `failed` or `retried`. Use a `count` above 1 to report several finished jobs at once.
+`kind` is `completed`, `failed` or `retried`. Use a `count` of up to 100,000 to report several finished jobs at once.
 
 ### Jobs and actions
+
+Search should look at the id, name, payload and error. Drainboard hides secret fields itself and drops results that only match a hidden value. Refuse to retry a job that has not failed: someone may click twice.
 
 Jobs, job pages, actions and results have the same shape as in the [API reference](/docs/api/jobs). To refuse a request, answer with any error status and `{ "code": "conflict", "message": "Why" }`. The message is shown to the person who clicked.

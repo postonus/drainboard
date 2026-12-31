@@ -256,18 +256,15 @@ pub fn Board.snapshot(b: Board) -> Vec<drainboard.QueueNow> {
 }
 
 pub fn Board.page(b: Board, q: drainboard.JobQuery) -> drainboard.JobPage {
-    let needle = std.text.ascii_lower_str(q.search)
+    let found: Vec<drainboard.Job> = []
     let newest = q.state is .Completed | .Failed | .Cancelled
-    let hits: i64 = 0
-    let out: Vec<drainboard.Job> = []
     for k in 0..b.jobs.len() {
         let i = if newest { b.jobs.len() - 1 - k } else { k }
-        if b.jobs[i].queue != q.queue || b.jobs[i].state != q.state { continue }
-        if !needle.is_empty() && !drainboard.bullmq.matches(b.jobs[i], needle) { continue }
-        if hits >= q.offset && hits < q.offset + q.limit { out.push(b.jobs[i].clone()) }
-        hits += 1
+        if b.jobs[i].queue == q.queue && b.jobs[i].state == q.state { found.push(b.jobs[i].clone()) }
     }
-    drainboard.JobPage { jobs: out, total: hits, scanned: if needle.is_empty() { 0 } else { hits }, more: q.offset + q.limit < hits }
+    let page = drainboard.JobPage { jobs: [], total: 0, scanned: if q.search.is_empty() { 0 } else { found.len().to_i64() }, more: false }
+    page.sift(q, found)
+    page
 }
 
 pub fn Board.job(b: Board, queue: str, id: str) -> drainboard.Job fails { drainboard.Fault } {
@@ -302,7 +299,7 @@ fn Board.requeue(mut b: Board, i: u64) {
 fn Board.one(mut b: Board, a: drainboard.Action, id: str) fails { drainboard.Fault } {
     let i = b.position(a.queue, id) ?? fail drainboard.fault(.NotFound, "Job $id no longer exists")
     match a.kind {
-        .Retry => if b.jobs[i].state is .Failed | .Completed { b.requeue(i) } else { fail drainboard.fault(.Conflict, "Job $id has already left that state") }
+        .Retry => if b.jobs[i].state is .Failed { b.requeue(i) } else { fail drainboard.fault(.Conflict, "Job $id has already left that state") }
         .Promote => if b.jobs[i].state is .Delayed { b.requeue(i) } else { fail drainboard.fault(.Conflict, "Job $id is no longer delayed") }
         .Cancel => {
             b.jobs[i].state = .Cancelled

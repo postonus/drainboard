@@ -5,6 +5,7 @@ import { JsonEditor, jsonText } from '@/components/json-editor'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import type { Job } from '@/lib/api'
+import { parseExact } from '@/lib/exact-json'
 import { toJson } from '@/lib/format'
 import { useSavePayload } from '@/lib/mutations'
 
@@ -24,8 +25,7 @@ export function EditJob({
     defaultValues: { data: toJson(job.data) },
     validators: { onSubmit: z.object({ data: jsonText }) },
     onSubmit: async ({ value }) => {
-      const parsed: unknown = JSON.parse(value.data)
-      const { result } = await save.mutateAsync({ data: parsed, retry })
+      const { result } = await save.mutateAsync({ data: parseExact(value.data), retry })
       if (result.errors.length === 0) onClose()
     },
   })

@@ -52,8 +52,19 @@ test('pg-boss: an operator finds, fixes and controls real jobs', async (t) => {
   assert.equal((await api.get(`/jobs/boss/reports/${unwanted}`)).state, 'cancelled')
   await until('the result to be stored', async () => (await api.get(`/jobs/boss/reports/${made.ids[0]}`)).state === 'completed')
 
+  await boss.createQueue('single', { policy: 'stately', retryLimit: 0 })
+  const stuck = []
+  for (let n = 0; n < 2; n++) {
+    stuck.push(await boss.send('single', { n }))
+    await boss.fetch('single')
+    await boss.fail('single', stuck[n], { message: 'no' })
+  }
+  const partly = await api.act('boss', { type: 'retry', queue: 'single', ids: stuck })
+  assert.deepEqual([partly.affected, partly.errors.map((error) => error.id)], [1, [stuck[1]]])
+  assert.equal((await api.get('/queues/boss/reports/jobs?state=completed&search=secret-1')).total, 0)
+
   await api.act('boss', { type: 'pause', queue: 'reports' })
-  assert.equal((await api.get('/queues'))[0].paused, true)
+  assert.equal((await api.get('/queues')).find((q) => q.name === 'reports').paused, true)
   await api.act('boss', { type: 'resume', queue: 'reports' })
   await until('history', async () => (await api.get('/metrics?source=boss&range=1h')).totals.completed >= 5)
   assert.equal((await api.act('boss', { type: 'clean', queue: 'reports', state: 'completed' })).affected, 5)

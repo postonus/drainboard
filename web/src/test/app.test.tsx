@@ -36,7 +36,11 @@ afterEach(() => {
 })
 
 test('an operator signs in, finds a failed job, fixes its payload and retries it', async () => {
-  const { user, history } = open('/queues?q=pay', { signedIn: false })
+  const { user, history, server } = open('/queues?q=pay', { signedIn: false })
+  const sent: string[] = []
+  server.events.on('request:start', async ({ request }) => {
+    if (request.url.includes('/actions/')) sent.push(await request.clone().text())
+  })
 
   await user.type(await screen.findByLabelText('Name'), 'sam')
   await user.type(screen.getByLabelText('Password'), 'wrong password')
@@ -66,10 +70,11 @@ test('an operator signs in, finds a failed job, fixes its payload and retries it
   expect(await screen.findByText(/This is not valid JSON/)).toBeVisible()
   await user.clear(payload)
   await user.click(payload)
-  await user.paste('{"orderId":"ord_fixed"}')
+  await user.paste('{"orderId":"ord_fixed","ref":12345678901234567890}')
   await user.click(screen.getByRole('button', { name: 'Save and retry' }))
 
   expect(await screen.findByText('Retried 1 job')).toBeVisible()
+  expect(sent[0]).toContain('"ref":12345678901234567890')
   await waitFor(() => expect(within(panel).getByText('Waiting')).toBeVisible())
   expect(within(panel).getByLabelText('Payload')).toHaveTextContent('ord_fixed')
   expect(within(panel).queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()

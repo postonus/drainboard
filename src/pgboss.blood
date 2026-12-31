@@ -200,22 +200,25 @@ pub fn snapshot(config: Config) -> Vec<drainboard.QueueNow> needs { drainboard.W
 
 pub fn jobs(config: Config, q: drainboard.JobQuery) -> drainboard.JobPage needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
     let target = pool(config)?
-    let needle = std.text.ascii_lower_str(q.search)
-    let matching = if q.search.is_empty() {
-        sql"true"
-    } else {
-        sql"(position($needle in lower(coalesce(j.data::text, ''))) > 0 OR position($needle in lower(coalesce(j.output::text, ''))) > 0 OR position($needle in j.id::text) > 0)"
-    }
     let table = within(config, "job")
-    let filter = sql"j.name = ${q.queue} AND ${in_state(q.state)} AND $matching"
-    let found = try {
+    let filter = sql"j.name = ${q.queue} AND ${in_state(q.state)}"
+    try {
         provide { sql.pg.Open(target) } {
             let total = sql"SELECT count(*)::bigint FROM $table j WHERE $filter".scalar<i64>()?
-            let rows = sql"SELECT ${columns()} FROM $table j WHERE $filter ORDER BY ${newest_first(q.state)} LIMIT ${q.limit} OFFSET ${q.offset}".query_as<JobRow>()?
-            (total, rows)
+            if q.search.is_empty() {
+                let rows = sql"SELECT ${columns()} FROM $table j WHERE $filter ORDER BY ${newest_first(q.state)} LIMIT ${q.limit} OFFSET ${q.offset}".query_as<JobRow>()?
+                return drainboard.JobPage { jobs: [job_from(r) for r in rows], total: total, scanned: 0, more: q.offset + q.limit < total }
+            }
+            let page = drainboard.JobPage { jobs: [], total: 0, scanned: 0, more: false }
+            while page.scanned < std.num.min(total, drainboard.bullmq.SEARCH_LIMIT) {
+                let rows = sql"SELECT ${columns()} FROM $table j WHERE $filter ORDER BY ${newest_first(q.state)} LIMIT 200 OFFSET ${page.scanned}".query_as<JobRow>()?
+                if rows.is_empty() { break }
+                page.sift(q, [job_from(r) for r in rows])
+                page.scanned = std.num.min(page.scanned + 200, total)
+            }
+            page
         }
     } catch { e => fail broken(e) }
-    drainboard.JobPage { jobs: [job_from(r) for r in found.1], total: found.0, scanned: 0, more: q.offset + q.limit < found.0 }
 }
 
 pub fn job(config: Config, queue: str, id: str) -> drainboard.Job needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
@@ -349,9 +352,11 @@ pub fn act(config: Config, a: drainboard.Action) -> drainboard.ActionResult need
                 _ => {
                     for id in a.ids {
                         let one = if a.kind is .RemoveSchedule { sql"coalesce(to_jsonb(s)->>'key', '') = $id" } else { sql"id::text = $id" }
-                        let n = change(config, a, one)?
-                        out.affected += n
-                        if n == 0 { out.errors.push(drainboard.ActionError { id: id.clone(), message: missed(a.kind) }) }
+                        match try change(config, a, one) {
+                            .Ok(0) => out.errors.push(drainboard.ActionError { id: id.clone(), message: missed(a.kind) })
+                            .Ok(n) => out.affected += n
+                            .Err(e) => out.errors.push(drainboard.ActionError { id: id.clone(), message: "Postgres refused: $e" })
+                        }
                     }
                 }
             }

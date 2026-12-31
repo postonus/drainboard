@@ -2,14 +2,12 @@ namespace drainboard.remote
 
 pub struct Config { pub url: str, pub token: str }
 
-pub fn Config.from_url(url: str) -> Config {
-    let at = url.find("@") ?? return Config { url: trimmed(url), token: "" }
-    let scheme = url.find("://") ?? return Config { url: trimmed(url), token: "" }
-    let first = drainboard.cut(url, scheme + 3, url.len()).find("/") ?? url.len()
-    if at > scheme + 3 + first { return Config { url: trimmed(url), token: "" } }
-    let user = drainboard.cut(url, scheme + 3, at)
-    let token = if user.starts_with(":") { drainboard.cut(user, 1, user.len()) } else { user }
-    Config { url: trimmed("${url[0..scheme + 3]}${url[at + 1..url.len()]}"), token: token }
+pub fn Config.from_url(url: str) -> Config fails { drainboard.Fault } {
+    let start = (url.find("://") ?? 0) + 3
+    let rest = drainboard.cut(url, start, url.len())
+    let at = rest.find("@") ?? return Config { url: trimmed(url), token: "" }
+    if !rest.starts_with(":") { fail drainboard.fault(.Invalid, "Write a source token as https://:token@host, and an @ in a path as %40") }
+    Config { url: trimmed("${url[0..start]}${rest[at + 1..rest.len()]}"), token: drainboard.cut(rest, 1, at) }
 }
 
 fn trimmed(url: str) -> str { if url.ends_with("/") { drainboard.cut(url, 0, url.len() - 1) } else { url.clone() } }
@@ -43,12 +41,18 @@ fn fetch<T: std.Json>(config: Config, path: str) -> T needs { http.Client } fail
 pub fn info(config: Config) -> drainboard.Info needs { http.Client } fails { drainboard.Fault } { fetch<drainboard.Info>(config, "/info")? }
 
 pub fn snapshot(config: Config) -> Vec<drainboard.QueueNow> needs { http.Client } fails { drainboard.Fault } {
-    fetch<Vec<drainboard.QueueNow>>(config, "/queues")?
+    let queues = fetch<Vec<drainboard.QueueNow>>(config, "/queues")?
+    for i in 0..queues.len() { queues[i].counts = queues[i].counts.sane() }
+    queues
 }
 
 pub fn jobs(config: Config, q: drainboard.JobQuery) -> drainboard.JobPage needs { http.Client } fails { drainboard.Fault } {
     let state = std.json.encode(q.state).replace("\"", "")
-    fetch<drainboard.JobPage>(config, "/queues/${segment(q.queue)}/jobs?state=$state&search=${segment(q.search)}&offset=${q.offset}&limit=${q.limit}")?
+    let page = fetch<drainboard.JobPage>(config, "/queues/${segment(q.queue)}/jobs?state=$state&search=${segment(q.search)}&offset=${q.offset}&limit=${q.limit}")?
+    if q.search.is_empty() { return page }
+    page.jobs = [j.clone() for j in page.jobs if drainboard.matches(j, q)]
+    page.total = q.offset + page.jobs.len().to_i64()
+    page
 }
 
 pub fn job(config: Config, queue: str, id: str) -> drainboard.Job needs { http.Client } fails { drainboard.Fault } {

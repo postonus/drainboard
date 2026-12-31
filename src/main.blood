@@ -91,13 +91,13 @@ fn listen(settings: drainboard.api.Settings, host: str, port: u16) needs { Reach
 fn serve(flags: Flags) needs { std.sys.Host, std.sys.Env, std.sys.Signals, std.sys.Stdio, crypto.Crypto, tls.Tls, std.tasks.Tasks } fails { Fault } {
     let sources = chosen(flags)?
     let host = setting(flags.host, "DRAINBOARD_HOST", "127.0.0.1")
-    let port = flags.port ?? (std.num.parse_i64(std.sys.Env.var_non_empty("DRAINBOARD_PORT") ?? "7777") ?? 7777).to_u16()
+    let port = flags.port ?? std.num.clamp(std.num.parse_i64(std.sys.Env.var_non_empty("DRAINBOARD_PORT") ?? "7777") ?? 7777, 0, 65535).to_u16()
     let database = setting(flags.db, "DRAINBOARD_DB", if flags.demo { "drainboard-demo.db" } else { "drainboard.db" })
     let settings = drainboard.api.Settings {
         sources: move sources,
         allow_actions: flags.allow_actions || flags.demo || (std.sys.Env.var_non_empty("DRAINBOARD_ALLOW_ACTIONS") ?? "") == "true",
         demo: flags.demo,
-        redact: [std.text.ascii_lower_str(w) for w in flags.redact],
+        redact: [drainboard.redact.plain(w) for w in flags.redact if !drainboard.redact.plain(w).is_empty()],
         version: VERSION,
         database: database.clone(),
     }
