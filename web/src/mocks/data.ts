@@ -42,6 +42,7 @@ type Plan = {
   counts: Partial<Counts>
   oldestWait?: number
   paused?: boolean
+  workers?: number
   attempts?: number
   faults?: Fault[]
   failedWithin?: number
@@ -200,6 +201,7 @@ const PLANS: Plan[] = [
     data: (index) => ({ accountId: 5_000 + index, month: '2026-11' }),
     perMinute: 5,
     runMs: 21_000,
+    workers: 0,
     counts: { waiting: 88, active: 2, blocked: 340, completed: 912, failed: 4, cancelled: 17 },
     oldestWait: 4 * MINUTE,
     faults: [
@@ -290,6 +292,7 @@ export type MockQueue = {
   source: string
   name: string
   paused: boolean
+  workers: number
   perMinute: number
   runMs: number
   jobs: Job[]
@@ -415,6 +418,7 @@ export function buildWorld(now = Date.now()) {
       source: plan.source,
       name: plan.name,
       paused: plan.paused ?? false,
+      workers: plan.workers ?? 4,
       perMinute: plan.perMinute,
       runMs: plan.runMs,
       jobs,
@@ -673,6 +677,7 @@ export function toQueue(queue: MockQueue): Queue {
     paused: queue.paused,
     counts,
     oldestWaiting,
+    workers: queue.workers,
     recent: { completed: totals.completed, failed: totals.failed, runP95: totals.runP95, spark },
   }
 }

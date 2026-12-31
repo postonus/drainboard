@@ -80,6 +80,9 @@ test('an operator signs in, finds a failed job, fixes its payload and retries it
   expect(within(panel).queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument()
   await user.click(within(panel).getByRole('button', { name: 'Close' }))
   expect(await screen.findByRole('link', { name: /^Failed 183/ })).toBeVisible()
+
+  await user.click(screen.getAllByRole('link', { name: 'Overview' })[0]!)
+  expect(await screen.findByText('No workers connected, 88 waiting')).toBeVisible()
 })
 
 test('selected jobs are removed only after the warning is accepted', async () => {

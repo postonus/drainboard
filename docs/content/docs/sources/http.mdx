@@ -48,10 +48,13 @@ The states are `waiting`, `active`, `delayed`, `retrying`, `blocked`, `completed
     "name": "thumbnails",
     "paused": false,
     "counts": { "waiting": 12, "active": 2, "delayed": 0, "retrying": 0, "blocked": 0, "completed": 940, "failed": 3, "cancelled": 0 },
-    "oldestWaiting": 1798688234104
+    "oldestWaiting": 1798688234104,
+    "workers": 4
   }
 ]
 ```
+
+`workers` is optional. Send it and the board warns when jobs wait and no worker is connected.
 
 ### `GET /events?cursor=`
 

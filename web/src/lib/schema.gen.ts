@@ -446,6 +446,8 @@ export interface components {
             paused: boolean;
             counts: components["schemas"]["Counts"];
             oldestWaiting: components["schemas"]["Time"] | null;
+            /** @description Workers connected now. Null when the source cannot tell */
+            workers: number | null;
             /** @description The last hour */
             recent: {
                 completed: number;

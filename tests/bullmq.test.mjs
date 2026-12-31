@@ -140,9 +140,10 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
 test('an operator sees why a job waits: its last error, and that no worker is left', async (t) => {
   const prefix = `t${process.pid}w`
   const connection = new Redis(REDIS, { maxRetriesPerRequest: null })
+  const blocking = connection.duplicate()
   const queue = new six.Queue('mail', { connection, prefix })
   const worker = new six.Worker('mail', async () => Promise.reject(new Error('Mailbox is full')), {
-    connection: connection.duplicate(),
+    connection: blocking,
     prefix,
     drainDelay: 1,
   })
@@ -153,6 +154,7 @@ test('an operator sees why a job waits: its last error, and that no worker is le
     const keys = await connection.keys(`${prefix}:*`)
     if (keys.length) await connection.del(keys)
     connection.disconnect()
+    blocking.disconnect()
   })
   const { id } = await queue.add('send', { phone: '555-0100', to: 'Ada' }, { attempts: 2, backoff: 3_600_000 })
   const server = await startWithAdmin(t, ['--source', `main=bullmq+${REDIS}?prefix=${prefix}`], { DRAINBOARD_REDACT: 'fax phone' })

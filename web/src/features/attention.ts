@@ -11,6 +11,9 @@ export function attentionReason(queue: Queue, now = Date.now()): { rank: number;
   if (queue.paused && queue.counts.waiting > 0) {
     return { rank: 3, text: `Paused with ${formatCount(queue.counts.waiting)} waiting` }
   }
+  if (queue.workers === 0 && queue.counts.waiting > 0) {
+    return { rank: 3, text: `No workers connected, ${formatCount(queue.counts.waiting)} waiting` }
+  }
   if (rate >= FAILING_RATE) {
     return { rank: 2 + rate, text: `${Math.round(rate * 100)}% failed in the last hour` }
   }
