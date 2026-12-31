@@ -1,0 +1,32 @@
+---
+title: Drainboard
+description: Every job queue on one board. One small binary you run yourself.
+---
+
+Drainboard is an open-source dashboard for background jobs. It connects to the queues you already run, shows what is stuck or failing, and lets you fix it: read the stack trace, correct the payload, run the job again.
+
+It reads BullMQ and pg-boss directly. Anything else can join through a small [HTTP protocol](/docs/sources/http).
+
+<Cards>
+  <Card title="Try the demo" href="/docs/quickstart">
+    One command, no queue needed.
+  </Card>
+  <Card title="Connect BullMQ" href="/docs/sources/bullmq">
+    Point it at Redis. Nothing to install in your app.
+  </Card>
+  <Card title="Give it to your agent" href="/docs/agents">
+    An MCP server, a JSON command line and an OpenAPI contract.
+  </Card>
+</Cards>
+
+## What you get
+
+- **One board** for every queue, whatever library runs it.
+- **Failures grouped by cause.** 1,200 failed jobs with the same bug show up as one line.
+- **Edit and retry.** Fix a bad payload and run the job again without writing a script.
+- **30 days of history** for throughput, run time and wait time, kept in one SQLite file.
+- **Sign-in, roles, API tokens and an audit log** in the open-source build.
+
+## Alpha
+
+Drainboard is new, and so is [Blood](https://github.com/anomalyco/blood), the language its server is written in. It listens on your own machine and changes nothing until you allow it. Read [what alpha means here](/docs/limits) before you point it at production.

@@ -1,0 +1,84 @@
+---
+title: Any other queue
+description: Answer a few HTTP requests and any job system can appear on the board.
+---
+
+If Drainboard does not speak your queue's language, put a small endpoint in front of it. Drainboard calls it; your code answers with JSON.
+
+```sh
+drainboard --source media=https://:your-token@jobs.internal/drainboard
+```
+
+The part before `@` is sent as `Authorization: Bearer your-token`.
+
+## Requests to answer
+
+| Request | Answer |
+| --- | --- |
+| `GET /info` | What the source supports |
+| `GET /queues` | Every queue with its counts |
+| `GET /queues/{queue}/jobs?state&search&offset&limit` | One page of jobs |
+| `GET /queues/{queue}/jobs/{id}` | One job |
+| `GET /events?cursor` | What finished since the cursor |
+| `GET /schedules` | Recurring jobs. Only called when `schedules` is true |
+| `POST /actions` | Make a change. Only called for the actions you list |
+
+Queue names and ids arrive percent-encoded. Times are milliseconds since 1970 UTC. Send `null` for a time you do not have.
+
+### `GET /info`
+
+```json
+{
+  "kind": "celery",
+  "version": "5.4",
+  "states": ["waiting", "active", "completed", "failed"],
+  "actions": ["retry"],
+  "schedules": false,
+  "note": ""
+}
+```
+
+The states are `waiting`, `active`, `delayed`, `retrying`, `blocked`, `completed`, `failed` and `cancelled`. List the ones you have.
+
+### `GET /queues`
+
+```json
+[
+  {
+    "name": "thumbnails",
+    "paused": false,
+    "counts": { "waiting": 12, "active": 2, "delayed": 0, "retrying": 0, "blocked": 0, "completed": 940, "failed": 3, "cancelled": 0 },
+    "oldestWaiting": 1798688234104
+  }
+]
+```
+
+### `GET /events?cursor=`
+
+Drainboard asks every two seconds and sends back the cursor from your last answer. The first cursor is empty. These events make the charts and the grouped errors.
+
+```json
+{
+  "cursor": "1042",
+  "events": [
+    {
+      "queue": "thumbnails",
+      "kind": "failed",
+      "at": 1798688234104,
+      "jobId": "77",
+      "name": "resize",
+      "count": 1,
+      "runMs": 420,
+      "waitMs": 15,
+      "message": "Unsupported image format",
+      "stack": "..."
+    }
+  ]
+}
+```
+
+`kind` is `completed`, `failed` or `retried`. Use a `count` above 1 to report several finished jobs at once.
+
+### Jobs and actions
+
+Jobs, job pages, actions and results have the same shape as in the [API reference](/docs/api/jobs). To refuse a request, answer with any error status and `{ "code": "conflict", "message": "Why" }`. The message is shown to the person who clicked.

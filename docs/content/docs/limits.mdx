@@ -1,0 +1,29 @@
+---
+title: What alpha means
+description: What to know before you use Drainboard for real work.
+---
+
+Drainboard's server is written in [Blood](https://github.com/anomalyco/blood), a young language that is itself in pre-alpha. We chose it because the result is one small, fast binary. It also means fewer people have checked it than a Go or Rust program.
+
+What we do about it:
+
+- It listens on your own machine unless you change `--host`.
+- It changes nothing until you add `--allow-actions`.
+- Encryption and password hashing use AWS-LC, not Blood's own unaudited code.
+- Every change is tested against real BullMQ and pg-boss workers.
+
+What we suggest:
+
+- Start on a development or staging queue.
+- Use a read-only database user while you get to know it.
+- Keep it on a private network.
+
+## Not there yet
+
+- Redis Cluster and Sentinel
+- TLS 1.2 connections to Redis and Postgres
+- Postgres hosts that only have an IPv6 address, and MD5 passwords
+- Alerts
+- Windows
+
+Found a problem? [Open an issue](https://github.com/postonus/drainboard/issues). For a security problem, use GitHub's private vulnerability report instead.

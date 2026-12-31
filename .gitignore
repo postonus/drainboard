@@ -1,0 +1,8 @@
+.blood/
+node_modules/
+dist/
+*.db
+*.db-*
+/drainboard
+.DS_Store
+src/gen/ui.blood

@@ -1,0 +1,533 @@
+namespace drainboard.api
+
+const SESSION_MS: i64 = 1_209_600_000
+const COOKIE: str = "drainboard_session"
+
+pub const ME: u32 = 1
+pub const SETUP: u32 = 2
+pub const LOGIN: u32 = 3
+pub const LOGOUT: u32 = 4
+pub const SOURCES: u32 = 5
+pub const QUEUES: u32 = 6
+pub const JOBS: u32 = 7
+pub const JOB: u32 = 8
+pub const SEARCH: u32 = 9
+pub const ACT: u32 = 10
+pub const METRICS: u32 = 11
+pub const ERRORS: u32 = 12
+pub const ERROR: u32 = 13
+pub const ERROR_SET: u32 = 14
+pub const ERROR_RETRY: u32 = 15
+pub const SCHEDULES: u32 = 16
+pub const USERS: u32 = 17
+pub const USER_ADD: u32 = 18
+pub const USER_SET: u32 = 19
+pub const USER_DROP: u32 = 20
+pub const TOKENS: u32 = 21
+pub const TOKEN_ADD: u32 = 22
+pub const TOKEN_DROP: u32 = 23
+pub const AUDIT: u32 = 24
+pub const MCP: u32 = 25
+
+pub struct Settings { pub sources: Vec<drainboard.Source>, pub allow_actions: bool, pub demo: bool, pub redact: Vec<str>, pub version: str, pub database: str }
+
+pub bundle Needs = { drainboard.Reach, drainboard.Live, drainboard.agent.Desk, sql.Db, std.sys.Random }
+
+pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let w = http.RoutePolicy { encoding: .Encoded, body_plan: .Worker {} }
+    b.add(.Get, "/api/v1/me", ME, w)?
+    b.add(.Post, "/api/v1/setup", SETUP, w)?
+    b.add(.Post, "/api/v1/login", LOGIN, w)?
+    b.add(.Post, "/api/v1/logout", LOGOUT, w)?
+    b.add(.Get, "/api/v1/sources", SOURCES, w)?
+    b.add(.Get, "/api/v1/queues", QUEUES, w)?
+    b.add(.Get, "/api/v1/queues/{source}/{queue}/jobs", JOBS, w)?
+    b.add(.Get, "/api/v1/jobs/{source}/{queue}/{id}", JOB, w)?
+    b.add(.Get, "/api/v1/search", SEARCH, w)?
+    b.add(.Post, "/api/v1/actions/{source}", ACT, w)?
+    b.add(.Get, "/api/v1/metrics", METRICS, w)?
+    b.add(.Get, "/api/v1/errors", ERRORS, w)?
+    b.add(.Get, "/api/v1/errors/{id}", ERROR, w)?
+    b.add(.Patch, "/api/v1/errors/{id}", ERROR_SET, w)?
+    b.add(.Post, "/api/v1/errors/{id}/retry", ERROR_RETRY, w)?
+    b.add(.Get, "/api/v1/schedules", SCHEDULES, w)?
+    b.add(.Get, "/api/v1/users", USERS, w)?
+    b.add(.Post, "/api/v1/users", USER_ADD, w)?
+    b.add(.Patch, "/api/v1/users/{id}", USER_SET, w)?
+    b.add(.Delete, "/api/v1/users/{id}", USER_DROP, w)?
+    b.add(.Get, "/api/v1/tokens", TOKENS, w)?
+    b.add(.Post, "/api/v1/tokens", TOKEN_ADD, w)?
+    b.add(.Delete, "/api/v1/tokens/{id}", TOKEN_DROP, w)?
+    b.add(.Get, "/api/v1/audit", AUDIT, w)?
+    b.add(.Post, "/mcp", MCP, w)?
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Role { Viewer, Operator, Admin }
+
+pub fn Role.rank(r: Role) -> i64 {
+    match r {
+        .Viewer => 0
+        .Operator => 1
+        .Admin => 2
+    }
+}
+
+pub fn role_name(r: Role) -> str {
+    match r {
+        .Viewer => "viewer"
+        .Operator => "operator"
+        .Admin => "admin"
+    }
+}
+
+fn role_of(text: str) -> Role {
+    match text {
+        "admin" => .Admin
+        "operator" => .Operator
+        _ => .Viewer
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct Person { pub name: str, pub role: Role }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Me { user: Option<Person>, setup_required: bool, actions: bool, demo: bool, version: str }
+
+@derive(std.Json)
+struct Setup { code: str, name: str, password: str }
+
+@derive(std.Json)
+struct Login { name: str, password: str }
+
+@derive(std.Json)
+struct NewUser { name: str, password: str, role: Role }
+
+@derive(std.Json)
+struct NewRole { role: Role }
+
+@derive(std.Json)
+struct NewStatus { status: str }
+
+@derive(std.Json)
+struct NewToken { name: str, role: Role }
+
+@derive(std.Json)
+struct CreatedToken { token: drainboard.store.Token, secret: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SourceView {
+    name: str,
+    kind: str,
+    version: str,
+    healthy: bool,
+    states: Vec<drainboard.State>,
+    actions: Vec<drainboard.ActionType>,
+    schedules: bool,
+    error: str,
+    note: str,
+    seen_at: Option<i64>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct QueueView { source: str, name: str, paused: bool, counts: drainboard.Counts, oldest_waiting: Option<i64>, recent: drainboard.store.Recent }
+
+@derive(std.Json)
+pub struct Match { source: str, job: drainboard.Job }
+
+fn broken(e: sql.Error) -> drainboard.Fault { drainboard.fault(.Internal, "The history database failed: $e") }
+
+fn random_text(bytes: u64) -> str needs { std.sys.Random } fails { drainboard.Fault } {
+    let raw = std.sys.Random.bytes(bytes) catch { e => fail drainboard.fault(.Internal, "No random numbers are available: $e") }
+    std.enc.hex_str(raw)
+}
+
+fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+fn derive_key(password: str, salt: str) -> str needs { crypto.Crypto } fails { drainboard.Fault } {
+    let key = crypto.argon2.hash(std.bytes.of_str(password), std.bytes.of_str(salt), crypto.argon2.Params { mem_kib: 19_456, iterations: 2, parallelism: 1 }) catch {
+        e => fail drainboard.fault(.Internal, "Password hashing failed: $e")
+    }
+    std.enc.hex_str(key)
+}
+
+fn hash_password(password: str) -> str needs { crypto.Crypto, std.sys.Random } fails { drainboard.Fault } {
+    let salt = random_text(16)?
+    "$salt.${derive_key(password, salt)?}"
+}
+
+fn password_fits(password: str, stored: str) -> bool needs { crypto.Crypto } fails { drainboard.Fault } {
+    let dot = stored.find(".") ?? return false
+    let key = derive_key(password, drainboard.cut(stored, 0, dot))?
+    std.crypto.ct_eq(std.bytes.of_str(key), std.bytes.of_str(drainboard.cut(stored, dot + 1, stored.len())))
+}
+
+fn cookie_of(req: http.Request) -> str {
+    let header = req.header("Cookie") ?? return ""
+    http.Cookie.get(header, COOKIE) ?? ""
+}
+
+fn same_origin(req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" || site == "none" }
+    let origin = req.header("Origin") ?? return true
+    let host = req.header("Host") ?? return false
+    origin == "http://$host" || origin == "https://$host"
+}
+
+pub fn person(settings: Settings, req: http.Request) -> Option<Person> needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
+    let now = drainboard.now_ms()
+    let held = if req.bearer() is .Some(token) {
+        drainboard.store.token_holder(digest(token), now) catch { e => fail broken(e) }
+    } else {
+        let cookie = cookie_of(req)
+        if cookie.is_empty() { Option<drainboard.store.Holder>.None } else {
+            drainboard.store.session_holder(digest(cookie), now) catch { e => fail broken(e) }
+        }
+    }
+    if held is .Some(h) { return .Some(Person { name: h.name.clone(), role: role_of(h.role) }) }
+    if settings.demo { .Some(Person { name: "demo", role: .Operator }) } else { .None }
+}
+
+fn require(settings: Settings, req: http.Request, least: Role) -> Person needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
+    let who = person(settings, req)? ?? fail drainboard.fault(.Unauthenticated, "Sign in, or send an API token")
+    if who.role.rank() < least.rank() { fail drainboard.fault(.Forbidden, "This needs the ${role_name(least)} role") }
+    who
+}
+
+fn status_of(code: drainboard.FaultCode) -> u16 {
+    match code {
+        .Invalid => 400
+        .Unauthenticated => 401
+        .Forbidden | .ReadOnly => 403
+        .NotFound => 404
+        .Conflict => 409
+        .Unsupported => 422
+        .RateLimited => 429
+        .Unreachable => 502
+        .Internal => 500
+    }
+}
+
+pub fn problem(f: drainboard.Fault) -> http.Response { http.Response.json(status_of(f.code), f) }
+
+fn body<T: std.Json>(req: http.Request) -> T fails { drainboard.Fault } {
+    let text = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => fail drainboard.fault(.Invalid, "The body must be UTF-8 JSON") }
+    std.json.decode<T>(text) catch { e => fail drainboard.fault(.Invalid, "The body does not match the API: $e") }
+}
+
+fn query(req: http.Request, key: str) -> str {
+    let raw = std.bytes.to_str(req.query()) catch { std.Malformed { .. } => return "" }
+    std.url.query_param(raw, key) ?? ""
+}
+
+fn part(req: http.Request, i: u64) -> str {
+    let raw = req.param(i) ?? ""
+    let out = ""
+    let _ = try std.url.decode_segment(raw, mut out)
+    out
+}
+
+fn number(text: str, otherwise: i64) -> i64 { std.num.parse_i64(text) ?? otherwise }
+
+pub fn source_named(settings: Settings, name: str) -> u64 fails { drainboard.Fault } {
+    for i in 0..settings.sources.len() { if settings.sources[i].name == name { return i } }
+    fail drainboard.fault(.NotFound, "There is no source named $name")
+}
+
+fn cleaned(settings: Settings, job: drainboard.Job) -> drainboard.Job {
+    let out = job.clone()
+    out.data = drainboard.redact.text(job.data, settings.redact)
+    out.result = drainboard.redact.text(job.result, settings.redact)
+    out.options = drainboard.redact.text(job.options, settings.redact)
+    out.progress = drainboard.redact.text(job.progress, settings.redact)
+    out
+}
+
+pub fn sources() -> Vec<SourceView> needs { drainboard.Live } {
+    [SourceView {
+        name: v.name.clone(), kind: v.info.kind.clone(), version: v.info.version.clone(), healthy: v.error.is_empty(), states: v.info.states.clone(),
+        actions: v.info.actions.clone(), schedules: v.info.schedules, error: v.error.clone(), note: v.info.note.clone(), seen_at: v.seen_at,
+    } for v in drainboard.Live.views()]
+}
+
+pub fn queues(source: str) -> Vec<QueueView> needs { drainboard.Live } {
+    let out: Vec<QueueView> = []
+    for v in drainboard.Live.views() {
+        if !source.is_empty() && v.name != source { continue }
+        for q in v.queues {
+            let recent = v.recent.lookup(q.name) ?? drainboard.store.Recent { spark: [0 for _ in 0..12] }
+            out.push(QueueView { source: v.name.clone(), name: q.name.clone(), paused: q.paused, counts: q.counts, oldest_waiting: q.oldest_waiting, recent: recent })
+        }
+    }
+    out
+}
+
+pub fn jobs(settings: Settings, source: str, q: drainboard.JobQuery) -> drainboard.JobPage needs { drainboard.Reach } fails { drainboard.Fault } {
+    let page = settings.sources[source_named(settings, source)?].jobs(q)?
+    page.jobs = [cleaned(settings, j) for j in page.jobs]
+    page
+}
+
+pub fn job(settings: Settings, source: str, queue: str, id: str) -> drainboard.Job needs { drainboard.Reach } fails { drainboard.Fault } {
+    cleaned(settings, settings.sources[source_named(settings, source)?].job(queue, id)?)
+}
+
+pub fn find(settings: Settings, id: str) -> Vec<Match> needs { drainboard.Reach, drainboard.Live } {
+    let out: Vec<Match> = []
+    for s in settings.sources {
+        let view = drainboard.Live.view(s.name) ?? continue
+        if !view.error.is_empty() { continue }
+        for name in view.names {
+            if out.len() >= 20 { return out }
+            if (try s.job(name, id)) is .Ok(j) { out.push(Match { source: s.name.clone(), job: cleaned(settings, j) }) }
+        }
+    }
+    out
+}
+
+pub fn schedules(settings: Settings) -> Vec<drainboard.Schedule> needs { drainboard.Reach, drainboard.Live } {
+    let out: Vec<drainboard.Schedule> = []
+    for s in settings.sources {
+        let view = drainboard.Live.view(s.name) ?? continue
+        if !view.error.is_empty() || !view.info.schedules { continue }
+        for row in (try s.schedules(view.names)).ok() ?? [] {
+            let one = row.clone()
+            one.source = s.name.clone()
+            one.data = drainboard.redact.text(row.data, settings.redact)
+            out.push(one)
+        }
+    }
+    out
+}
+
+fn verb(kind: drainboard.ActionType) -> str { std.json.encode(kind).replace("\"", "") }
+
+pub fn act(settings: Settings, who: Person, source: str, asked: drainboard.Action) -> drainboard.ActionResult needs { Needs } fails { drainboard.Fault } {
+    if who.role.rank() < Role.Operator.rank() { fail drainboard.fault(.Forbidden, "This needs the operator role") }
+    if !settings.allow_actions { fail drainboard.fault(.ReadOnly, "Drainboard is read-only. Start it with --allow-actions to change jobs") }
+    let at = source_named(settings, source)?
+    if asked.ids.len() > 1000 { fail drainboard.fault(.Invalid, "Send at most 1000 ids at a time") }
+    if asked.queue.is_empty() { fail drainboard.fault(.Invalid, "queue is required") }
+    let a = asked.clone()
+    if a.kind is .Edit | .Enqueue {
+        if (try std.json.Value.parse(a.data)).is_err() { fail drainboard.fault(.Invalid, "data must be JSON") }
+    }
+    if a.kind is .Clean && a.state is .None { fail drainboard.fault(.Invalid, "state is required, because clean deletes jobs for good") }
+    if a.kind is .Enqueue {
+        if a.name.is_empty() { fail drainboard.fault(.Invalid, "name is required") }
+        a.data = drainboard.redact.restore(a.data, "null")?
+    }
+    if a.kind is .Edit {
+        if a.ids.len() != 1 { fail drainboard.fault(.Invalid, "Edit one job at a time") }
+        a.data = drainboard.redact.restore(a.data, settings.sources[at].job(a.queue, a.ids[0])?.data)?
+    }
+    let result = settings.sources[at].act(a)?
+    let detail = if a.ids.is_empty() { "${result.affected} changed" } else { "${result.affected} of ${a.ids.len()}: ${std.text.join(a.ids.slice(0, std.num.min(a.ids.len(), 20)), ", ")}" }
+    drainboard.store.note(who.name, verb(a.kind), "$source/${a.queue}", detail, drainboard.now_ms()) catch { e => fail broken(e) }
+    refresh(settings, at)
+    result
+}
+
+fn refresh(settings: Settings, at: u64) needs { drainboard.Reach, drainboard.Live } {
+    let view = drainboard.Live.view(settings.sources[at].name) ?? return
+    if (try settings.sources[at].snapshot(view.names)) is .Ok(fresh) {
+        drainboard.Live.changed(view.name, fresh)
+    }
+}
+
+fn me(settings: Settings, who: Option<Person>) -> http.Response needs { drainboard.Live } {
+    http.Response.json(200, Me { user: who.clone(), setup_required: !drainboard.Live.code().is_empty(), actions: settings.allow_actions, demo: settings.demo, version: settings.version.clone() })
+}
+
+fn session_cookie(req: http.Request, value: str, age: str) -> str {
+    let secure = if (req.header("X-Forwarded-Proto") ?? "") == "https" { "; Secure" } else { "" }
+    "$COOKIE=$value; Path=/; HttpOnly; SameSite=Lax; Max-Age=$age$secure"
+}
+
+fn start_session(settings: Settings, req: http.Request, account: i64, who: Person) -> http.Response needs { Needs } fails { drainboard.Fault } {
+    let secret = random_text(32)?
+    drainboard.store.open_session(digest(secret), account, drainboard.now_ms() + SESSION_MS) catch { e => fail broken(e) }
+    me(settings, .Some(who.clone())).with_header("Set-Cookie", session_cookie(req, secret, "1209600"))
+}
+
+fn check_name(name: str, password: str) fails { drainboard.Fault } {
+    if name.trim().is_empty() || name.len() > 64 { fail drainboard.fault(.Invalid, "A name needs 1 to 64 characters") }
+    if password.len() < 10 || password.len() > 256 { fail drainboard.fault(.Invalid, "A password needs 10 to 256 characters") }
+}
+
+fn setup(settings: Settings, req: http.Request) -> http.Response needs { Needs } fails { drainboard.Fault } {
+    let now = drainboard.now_ms()
+    if !drainboard.Live.may_try("setup", now) { fail drainboard.fault(.RateLimited, "Too many tries. Wait five minutes") }
+    let code = drainboard.Live.code()
+    let asked = body<Setup>(req)?
+    if code.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(asked.code.trim().clone()), std.bytes.of_str(code)) {
+        fail drainboard.fault(.Forbidden, "That is not the code Drainboard printed when it started")
+    }
+    check_name(asked.name, asked.password)?
+    let made = drainboard.store.add_account(asked.name, hash_password(asked.password)?, "admin", now) catch {
+        drainboard.Fault { code, message } => fail drainboard.fault(code, message)
+        e => fail broken(e)
+    }
+    drainboard.Live.take_code()
+    start_session(settings, req, made.id, Person { name: made.name.clone(), role: .Admin })?
+}
+
+fn login(settings: Settings, req: http.Request) -> http.Response needs { Needs } fails { drainboard.Fault } {
+    let asked = body<Login>(req)?
+    if !drainboard.Live.may_try(std.text.ascii_lower_str(asked.name), drainboard.now_ms()) { fail drainboard.fault(.RateLimited, "Too many tries. Wait five minutes") }
+    let found = drainboard.store.secret(asked.name) catch { e => fail broken(e) }
+    let stored = if found is .Some(s) { s.password.clone() } else { "00.00" }
+    let fits = password_fits(asked.password, stored)?
+    let .Some(account) = found else { fail drainboard.fault(.Unauthenticated, "That name and password do not match") }
+    if !fits { fail drainboard.fault(.Unauthenticated, "That name and password do not match") }
+    let people = drainboard.store.accounts() catch { e => fail broken(e) }
+    for p in people {
+        if p.id == account.id { return start_session(settings, req, p.id, Person { name: p.name.clone(), role: role_of(p.role) })? }
+    }
+    fail drainboard.fault(.Unauthenticated, "That name and password do not match")
+}
+
+pub fn errors(status: str, source: str, queue: str, search: str) -> Vec<drainboard.store.Group> needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
+    drainboard.store.groups(status, source, queue, search, drainboard.now_ms()) catch { e => fail broken(e) }
+}
+
+pub fn error_detail(id: i64) -> drainboard.store.GroupDetail needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
+    drainboard.store.group(id, drainboard.now_ms()) catch {
+        drainboard.Fault { code, message } => fail drainboard.fault(code, message)
+        e => fail broken(e)
+    }
+}
+
+pub fn set_error(id: i64, who: Person, status: str) -> drainboard.store.GroupDetail needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
+    drainboard.store.set_status(id, status) catch {
+        drainboard.Fault { code, message } => fail drainboard.fault(code, message)
+        e => fail broken(e)
+    }
+    drainboard.store.note(who.name, "error_$status", "error/$id", "", drainboard.now_ms()) catch { e => fail broken(e) }
+    error_detail(id)?
+}
+
+pub fn retry_error(settings: Settings, who: Person, id: i64) -> drainboard.ActionResult needs { Needs } fails { drainboard.Fault } {
+    let found = error_detail(id)?
+    if found.jobs.is_empty() { fail drainboard.fault(.NotFound, "No failed jobs are kept for this error") }
+    act(settings, who, found.group.source, drainboard.Action { kind: .Retry, queue: found.group.queue.clone(), ids: [j.id.clone() for j in found.jobs] })?
+}
+
+pub fn metrics(settings: Settings, source: str, queue: str, range: str) -> drainboard.store.Metrics needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
+    if !source.is_empty() { let _ = source_named(settings, source)? }
+    if source.is_empty() && !queue.is_empty() { fail drainboard.fault(.Invalid, "queue needs source") }
+    drainboard.store.metrics(source, queue, if range.is_empty() { "1h" } else { range.clone() }, drainboard.now_ms()) catch {
+        drainboard.Fault { code, message } => fail drainboard.fault(code, message)
+        e => fail broken(e)
+    }
+}
+
+pub fn job_query(queue: str, state: str, search: str, offset: str, limit: str) -> drainboard.JobQuery fails { drainboard.Fault } {
+    let wanted = std.json.decode<drainboard.State>("\"${state.replace("\"", "")}\"") catch { std.json.Bad { .. } => fail drainboard.fault(.Invalid, "state must be waiting, active, delayed, retrying, blocked, completed, failed or cancelled") }
+    drainboard.JobQuery { queue: queue.clone(), state: wanted, search: search.clone(), offset: std.num.max(number(offset, 0), 0), limit: std.num.min(std.num.max(number(limit, 50), 1), 200) }
+}
+
+fn access(settings: Settings, route: u32, req: http.Request) -> http.Response needs { Needs } fails { drainboard.Fault } {
+    let who = require(settings, req, .Admin)?
+    let now = drainboard.now_ms()
+    let id = number(part(req, 0), 0)
+    let answer: http.Response = try {
+        match route {
+            USERS => http.Response.json(200, drainboard.store.accounts()?)
+            USER_ADD => {
+                let asked = body<NewUser>(req)?
+                check_name(asked.name, asked.password)?
+                let made = drainboard.store.add_account(asked.name, hash_password(asked.password)?, role_name(asked.role), now)?
+                drainboard.store.note(who.name, "add_user", asked.name, role_name(asked.role), now)?
+                http.Response.json(201, made)
+            }
+            USER_SET => {
+                let asked = body<NewRole>(req)?
+                let changed = drainboard.store.set_role(id, role_name(asked.role))?
+                drainboard.store.note(who.name, "change_role", changed.name, changed.role, now)?
+                http.Response.json(200, changed)
+            }
+            USER_DROP => {
+                drainboard.store.remove_account(id)?
+                drainboard.store.note(who.name, "remove_user", "$id", "", now)?
+                http.Response.no_content()
+            }
+            TOKENS => http.Response.json(200, drainboard.store.tokens()?)
+            TOKEN_ADD => {
+                let asked = body<NewToken>(req)?
+                if asked.name.trim().is_empty() || asked.name.len() > 64 { fail drainboard.fault(.Invalid, "A name needs 1 to 64 characters") }
+                let secret = "drain_${random_text(32)?}"
+                let made = drainboard.store.add_token(asked.name, digest(secret), role_name(asked.role), now)?
+                drainboard.store.note(who.name, "add_token", asked.name, role_name(asked.role), now)?
+                http.Response.json(201, CreatedToken { token: made, secret: secret })
+            }
+            TOKEN_DROP => {
+                drainboard.store.remove_token(id)?
+                drainboard.store.note(who.name, "remove_token", "$id", "", now)?
+                http.Response.no_content()
+            }
+            _ => http.Response.json(200, drainboard.store.entries(number(query(req, "before"), 0))?)
+        }
+    } catch {
+        drainboard.Fault { code, message } => fail drainboard.fault(code, message)
+        e => fail broken(e)
+    }
+    answer
+}
+
+fn answer(settings: Settings, route: u32, req: http.Request) -> http.Response needs { Needs } fails { drainboard.Fault } {
+    let reads = req.method() is .Get | .Head
+    if !reads && req.bearer() is .None && !same_origin(req) { fail drainboard.fault(.Forbidden, "This request came from another site") }
+    match route {
+        ME => me(settings, person(settings, req)?)
+        SETUP => setup(settings, req)?
+        LOGIN => login(settings, req)?
+        LOGOUT => {
+            drainboard.store.close_session(digest(cookie_of(req))) catch { e => fail broken(e) }
+            http.Response.no_content().with_header("Set-Cookie", session_cookie(req, "", "0"))
+        }
+        USERS | USER_ADD | USER_SET | USER_DROP | TOKENS | TOKEN_ADD | TOKEN_DROP | AUDIT => access(settings, route, req)?
+        ACT => http.Response.json(200, act(settings, require(settings, req, .Operator)?, part(req, 0), body<drainboard.Action>(req)?)?)
+        ERROR_SET => http.Response.json(200, set_error(number(part(req, 0), 0), require(settings, req, .Operator)?, body<NewStatus>(req)?.status)?)
+        ERROR_RETRY => http.Response.json(200, retry_error(settings, require(settings, req, .Operator)?, number(part(req, 0), 0))?)
+        MCP => {
+            if req.bearer() is .None && !settings.demo { return problem(drainboard.fault(.Unauthenticated, "Send an API token as Authorization: Bearer")).with_header("WWW-Authenticate", "Bearer") }
+            drainboard.agent.converse(settings, require(settings, req, .Viewer)?, req)?
+        }
+        _ => {
+            let _ = require(settings, req, .Viewer)?
+            match route {
+                SOURCES => http.Response.json(200, sources())
+                QUEUES => http.Response.json(200, queues(query(req, "source")))
+                JOBS => http.Response.json(200, jobs(settings, part(req, 0), job_query(part(req, 1), query(req, "state"), query(req, "search"), query(req, "offset"), query(req, "limit"))?)?)
+                JOB => http.Response.json(200, job(settings, part(req, 0), part(req, 1), part(req, 2))?)
+                SEARCH => http.Response.json(200, find(settings, query(req, "id")))
+                METRICS => http.Response.json(200, metrics(settings, query(req, "source"), query(req, "queue"), query(req, "range"))?)
+                ERRORS => http.Response.json(200, errors(query(req, "status"), query(req, "source"), query(req, "queue"), query(req, "search"))?)
+                ERROR => http.Response.json(200, error_detail(number(part(req, 0), 0))?)
+                SCHEDULES => http.Response.json(200, schedules(settings))
+                _ => fail drainboard.fault(.NotFound, "There is nothing here")
+            }
+        }
+    }
+}
+
+fn reply_to(settings: Settings, route: u32, req: http.Request) -> http.Response needs { drainboard.Reach, drainboard.Live, drainboard.agent.Desk, std.sys.Random } {
+    try {
+        provide { sql.sqlite.Open(settings.database, sql.sqlite.OpenOptions {}) } { answer(settings, route, req)? }
+    } catch {
+        drainboard.Fault { code, message } => problem(drainboard.fault(code, message))
+        e => problem(broken(e))
+    }
+}
+
+pub layer Worker(settings: Settings): http.WorkerHandler needs { drainboard.Reach, drainboard.Live, drainboard.agent.Desk, std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(reply_to(settings, meta.route_id, req).with_header("Cache-Control", "no-store"))
+    }
+}

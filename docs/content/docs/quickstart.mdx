@@ -1,0 +1,57 @@
+---
+title: Quickstart
+description: See the demo, then connect a real queue.
+---
+
+import { Step, Steps } from 'fumadocs-ui/components/steps';
+
+<Steps>
+<Step>
+
+### Run the demo
+
+```sh
+npx drainboard --demo
+```
+
+Open [127.0.0.1:7777](http://127.0.0.1:7777). Five made-up queues are running. Try retrying a failed job or pausing a queue.
+
+</Step>
+<Step>
+
+### Connect your queue
+
+Give each source a name and a URL.
+
+```sh
+npx drainboard --source shop=bullmq+redis://127.0.0.1:6379
+```
+
+Repeat `--source` for more:
+
+```sh
+npx drainboard \
+  --source shop=bullmq+redis://127.0.0.1:6379 \
+  --source reports=pgboss+postgres://user:password@127.0.0.1:5432/app
+```
+
+</Step>
+<Step>
+
+### Create the first admin
+
+The first start prints a setup code in the terminal. Open the board, enter the code, and choose a name and password. The code stops working once an admin exists.
+
+</Step>
+<Step>
+
+### Allow changes when you are ready
+
+Drainboard starts read-only. Add `--allow-actions` to let operators retry, edit, pause and delete jobs.
+
+```sh
+npx drainboard --source shop=bullmq+redis://127.0.0.1:6379 --allow-actions
+```
+
+</Step>
+</Steps>

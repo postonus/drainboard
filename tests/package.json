@@ -1,0 +1,17 @@
+{
+  "name": "drainboard-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=4 --test-timeout=60000"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ajv": "^8.17.1",
+    "bullmq5": "npm:bullmq@5.81.5",
+    "bullmq6": "npm:bullmq@6.9.11",
+    "ioredis": "^5.8.0",
+    "pg-boss": "12.43.0",
+    "yaml": "^2.8.0"
+  }
+}

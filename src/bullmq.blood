@@ -1,0 +1,737 @@
+namespace drainboard.bullmq
+
+const SEARCH_LIMIT: i64 = 2000
+const EVENT_BATCH: u64 = 1000
+const JOB_FIELDS: [str; 14] = ["name", "data", "opts", "timestamp", "delay", "priority", "processedOn", "finishedOn", "failedReason", "atm", "attemptsMade", "pb", "parent", "stc"]
+
+pub struct Config { pub url: str, pub prefix: str }
+
+pub fn Config.from_url(url: str) -> Config {
+    let prefix = "bull"
+    let kept = ""
+    let split = url.find("?") ?? url.len()
+    let base = drainboard.cut(url, 0, split)
+    if split < url.len() {
+        for part in drainboard.cut(url, split + 1, url.len()).split("&") {
+            if part.starts_with("prefix=") { prefix = drainboard.cut(part, 7, part.len()) } else {
+                kept.push(if kept.is_empty() { "?" } else { "&" })
+                kept.push(part)
+            }
+        }
+    }
+    Config { url: "$base$kept", prefix: prefix }
+}
+
+fn broken(e: redis.Error) -> drainboard.Fault { drainboard.fault(.Unreachable, "Redis: $e") }
+
+pub fn open(config: Config) -> redis.Client needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let parsed = redis.Config.from_url(config.url) catch { e => fail broken(e) }
+    parsed.connect_timeout_ms = 4000
+    parsed.read_timeout_ms = 8000
+    parsed.write_timeout_ms = 8000
+    parsed.client_name = "drainboard"
+    redis.Client.connect(parsed) catch { e => fail broken(e) }
+}
+
+fn command(mut c: redis.Client, args: [str]) -> redis.Value needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    c.cmd_strs(args) catch { e => fail broken(e) }
+}
+
+fn pipeline(mut c: redis.Client, commands: Vec<Vec<str>>) -> Vec<redis.Value> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    if commands.is_empty() { return [] }
+    let pipe = redis.Pipeline.new()
+    for one in commands { pipe.cmd_strs(one) }
+    let replies = c.exec_pipeline(move pipe) catch { e => fail broken(e) }
+    let out: Vec<redis.Value> = []
+    for reply in move replies {
+        match move reply {
+            .Ok(v) => out.push(v)
+            .Err(e) => fail drainboard.fault(.Unreachable, "Redis: ${e.message()}")
+        }
+    }
+    out
+}
+
+fn text_of(v: redis.Value) -> str {
+    match v {
+        .Bulk(b) => b.to_str() ?? ""
+        .SimpleString(s) => s.clone()
+        .Int(n) => "$n"
+        .Double(d) => "${d.to_i64()}"
+        _ => ""
+    }
+}
+
+fn int_of(v: redis.Value) -> i64 {
+    match v {
+        .Int(n) => n
+        .Double(d) => d.to_i64()
+        _ => std.num.parse_i64(text_of(v)) ?? 0
+    }
+}
+
+fn is_nil(v: redis.Value) -> bool { v is .Null }
+
+fn texts_of(v: redis.Value) -> Vec<str> {
+    match v {
+        .Array(items) | .Set(items) => [text_of(i) for i in items]
+        _ => []
+    }
+}
+
+fn pairs_of(v: redis.Value) -> Vec<(str, str)> {
+    match v {
+        .Map(entries) => [(text_of(e.key), text_of(e.value)) for e in entries]
+        .Array(items) => {
+            let out: Vec<(str, str)> = []
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                out.push((text_of(items[i]), text_of(items[i + 1])))
+                i += 2
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+fn pick(fields: Vec<(str, str)>, key: str) -> str {
+    for f in fields { if f.0 == key { return f.1.clone() } }
+    ""
+}
+
+fn when(text: str) -> Option<i64> {
+    let n = std.num.parse_i64(text) ?? 0
+    if n > 0 { .Some(n) } else { .None }
+}
+
+fn number(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+
+fn version_of(raw: str) -> str {
+    let at = raw.find(":") ?? return ""
+    drainboard.cut(raw, at + 1, raw.len())
+}
+
+fn major(version: str) -> i64 { number(version[0..version.find(".") ?? version.len()]) }
+
+fn minor(version: str) -> i64 {
+    let parts = version.split(".")
+    if parts.len() > 1 { number(parts[1]) } else { 0 }
+}
+
+pub fn writable(version: str) -> bool { major(version) == 6 || (major(version) == 5 && minor(version) >= 58) }
+
+pub fn discover(config: Config) -> Vec<str> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let names: Vec<str> = []
+    let cursor = "0"
+    let head = "${config.prefix}:"
+    loop {
+        match command(mut c, ["SCAN", cursor, "MATCH", "$head*:meta", "COUNT", "1000", "TYPE", "hash"])? {
+            .Array(parts) => {
+                cursor = text_of(parts[0])
+                let keys = texts_of(parts[1])
+                for key in keys {
+                    let name = drainboard.cut(key, head.len(), key.len() - 5)
+                    if !name.contains(":") && !names.contains(name) { names.push(name) }
+                }
+            }
+            _ => break
+        }
+        if cursor == "0" { break }
+    }
+    names.sort()
+    names
+}
+
+pub fn info(config: Config, names: Vec<str>) -> drainboard.Info needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let commands: Vec<Vec<str>> = [["HGET", "${config.prefix}:$n:meta", "version"] for n in names]
+    let versions = [version_of(text_of(v)) for v in pipeline(mut c, commands)?]
+    let newest = ""
+    let behind: u64 = 0
+    for v in versions {
+        if newest.is_empty() || major(v) > major(newest) { newest = v.clone() }
+        if !writable(v) { behind += 1 }
+    }
+    drainboard.Info {
+        kind: "bullmq",
+        version: newest,
+        states: [.Waiting, .Active, .Delayed, .Blocked, .Completed, .Failed],
+        actions: [.Retry, .Promote, .Remove, .Edit, .Enqueue, .Pause, .Resume, .RetryAll, .Clean, .RemoveSchedule],
+        schedules: true,
+        note: if behind == 0 { "" } else { "$behind of ${versions.len()} queues were last opened by a BullMQ version other than 5.58+ or 6. Those are read-only." },
+    }
+}
+
+pub fn snapshot(config: Config, names: Vec<str>) -> Vec<drainboard.QueueNow> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let commands: Vec<Vec<str>> = []
+    for n in names {
+        let b = "${config.prefix}:$n"
+        commands.push(["LLEN", "$b:wait"])
+        commands.push(["LLEN", "$b:paused"])
+        commands.push(["ZCARD", "$b:prioritized"])
+        commands.push(["LLEN", "$b:active"])
+        commands.push(["ZCARD", "$b:delayed"])
+        commands.push(["ZCARD", "$b:waiting-children"])
+        commands.push(["ZCARD", "$b:completed"])
+        commands.push(["ZCARD", "$b:failed"])
+        commands.push(["HEXISTS", "$b:meta", "paused"])
+        commands.push(["LINDEX", "$b:wait", "-1"])
+        commands.push(["LINDEX", "$b:paused", "-1"])
+    }
+    let r = pipeline(mut c, commands)?
+    let fronts: Vec<Vec<str>> = []
+    for i in 0..names.len() {
+        let front = text_of(r[i * 11 + 9])
+        let id = if front.is_empty() { text_of(r[i * 11 + 10]) } else { front }
+        fronts.push(["HMGET", "${config.prefix}:${names[i]}:$id", "timestamp", "delay"])
+    }
+    let ages = pipeline(mut c, fronts)?
+    let out: Vec<drainboard.QueueNow> = []
+    for i in 0..names.len() {
+        let at = i * 11
+        let age = texts_of(ages[i])
+        out.push(drainboard.QueueNow {
+            name: names[i].clone(),
+            paused: int_of(r[at + 8]) == 1,
+            counts: drainboard.Counts {
+                waiting: int_of(r[at]) + int_of(r[at + 1]) + int_of(r[at + 2]),
+                active: int_of(r[at + 3]),
+                delayed: int_of(r[at + 4]),
+                blocked: int_of(r[at + 5]),
+                completed: int_of(r[at + 6]),
+                failed: int_of(r[at + 7]),
+            },
+            oldest_waiting: if age.len() == 2 { when(age[0]) } else { .None },
+        })
+    }
+    out
+}
+
+fn window(base: str, state: drainboard.State, start: i64, stop: i64) -> Vec<str> {
+    match state {
+        .Delayed => ["ZRANGE", "$base:delayed", "$start", "$stop"]
+        .Completed => ["ZREVRANGE", "$base:completed", "$start", "$stop"]
+        .Failed => ["ZREVRANGE", "$base:failed", "$start", "$stop"]
+        .Blocked => ["ZREVRANGE", "$base:waiting-children", "$start", "$stop"]
+        _ => ["LRANGE", "$base:active", "$start", "$stop"]
+    }
+}
+
+fn ids_in(mut c: redis.Client, base: str, state: drainboard.State, offset: i64, limit: i64) -> Vec<str> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    if state is .Cancelled | .Retrying { return [] }
+    if !(state is .Waiting) { return texts_of(command(mut c, window(base, state, offset, offset + limit - 1))?) }
+    let sizes = pipeline(mut c, [["LLEN", "$base:wait"], ["LLEN", "$base:paused"], ["ZCARD", "$base:prioritized"]])?
+    let out: Vec<str> = []
+    let skip = offset
+    for i in 0..sizes.len() {
+        let size = int_of(sizes[i])
+        let room = limit - out.len().to_i64()
+        if skip >= size || room <= 0 {
+            skip = std.num.max(skip - size, 0)
+            continue
+        }
+        let last = std.num.min(skip + room, size)
+        if i == 2 {
+            for id in texts_of(command(mut c, ["ZRANGE", "$base:prioritized", "$skip", "${last - 1}"])?) { out.push(id.clone()) }
+        } else {
+            let list = if i == 0 { "wait" } else { "paused" }
+            let found = texts_of(command(mut c, ["LRANGE", "$base:$list", "${-last}", "${-skip - 1}"])?)
+            let at = found.len()
+            while at > 0 {
+                at -= 1
+                if !found[at].starts_with("0:") { out.push(found[at].clone()) }
+            }
+        }
+        skip = 0
+    }
+    out
+}
+
+fn attempts_allowed(opts: str) -> i64 {
+    let root = std.json.Value.parse(opts) catch { std.json.Bad { .. } => return 1 }
+    let .Some(n) = root.get_view("attempts") else { return 1 }
+    std.num.max(n.as_i64() ?? 1, 1)
+}
+
+fn parent_of(raw: str) -> Option<drainboard.Ref> {
+    let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    let .Some(id) = root.get_view("id") else { return .None }
+    let .Some(key) = root.get_view("queueKey") else { return .None }
+    .Some(drainboard.Ref { queue: last_part(key.as_str() ?? ""), id: id.as_str() ?? "", state: "", name: "" })
+}
+
+fn last_part(key: str) -> str {
+    let parts = key.split(":")
+    parts[parts.len() - 1].clone()
+}
+
+fn job_from(queue: str, id: str, state: drainboard.State, f: Vec<(str, str)>) -> drainboard.Job {
+    let made = if pick(f, "atm").is_empty() { pick(f, "attemptsMade") } else { pick(f, "atm") }
+    let created = when(pick(f, "timestamp"))
+    let delay = number(pick(f, "delay"))
+    drainboard.Job {
+        queue: queue.clone(),
+        id: id.clone(),
+        name: pick(f, "name"),
+        state: state,
+        priority: number(pick(f, "priority")),
+        attempts: number(made),
+        max_attempts: attempts_allowed(pick(f, "opts")),
+        created_at: created,
+        run_at: if state is .Delayed { .Some((created ?? 0) + delay) } else { .None },
+        started_at: when(pick(f, "processedOn")),
+        finished_at: when(pick(f, "finishedOn")),
+        error: if state is .Failed { pick(f, "failedReason") } else { "" },
+        data: drainboard.json_or_text(pick(f, "data")),
+        worker: pick(f, "pb"),
+        parent: parent_of(pick(f, "parent")),
+    }
+}
+
+fn load(mut c: redis.Client, base: str, queue: str, state: drainboard.State, ids: Vec<str>) -> Vec<drainboard.Job> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let commands: Vec<Vec<str>> = []
+    for id in ids {
+        let one: Vec<str> = ["HMGET", "$base:$id"]
+        for field in JOB_FIELDS { one.push(field.clone()) }
+        commands.push(one)
+    }
+    let replies = pipeline(mut c, commands)?
+    let out: Vec<drainboard.Job> = []
+    for i in 0..ids.len() {
+        let values = texts_of(replies[i])
+        if values.len() < JOB_FIELDS.len() || values[3].is_empty() { continue }
+        let fields: Vec<(str, str)> = [(JOB_FIELDS[k].clone(), values[k].clone()) for k in 0..values.len()]
+        out.push(job_from(queue, ids[i], state, fields))
+    }
+    out
+}
+
+pub fn matches(job: drainboard.Job, needle: str) -> bool {
+    std.text.ascii_lower_str(job.name).contains(needle) || job.id.contains(needle) || std.text.ascii_lower_str(job.data).contains(needle) || std.text.ascii_lower_str(job.error).contains(needle)
+}
+
+pub fn jobs(config: Config, q: drainboard.JobQuery) -> drainboard.JobPage needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let base = "${config.prefix}:${q.queue}"
+    let total = count(mut c, base, q.state)?
+    if q.search.is_empty() {
+        let ids = ids_in(mut c, base, q.state, q.offset, q.limit)?
+        return drainboard.JobPage { jobs: load(mut c, base, q.queue, q.state, ids)?, total: total, scanned: 0, more: q.offset + q.limit < total }
+    }
+    let needle = std.text.ascii_lower_str(q.search)
+    let found: Vec<drainboard.Job> = []
+    let hits: i64 = 0
+    let scanned: i64 = 0
+    while scanned < std.num.min(total, SEARCH_LIMIT) {
+        let ids = ids_in(mut c, base, q.state, scanned, 200)?
+        if ids.is_empty() { break }
+        for job in move load(mut c, base, q.queue, q.state, ids)? {
+            if !matches(job, needle) { continue }
+            if hits >= q.offset && hits < q.offset + q.limit { found.push(job) }
+            hits += 1
+        }
+        scanned += 200
+    }
+    drainboard.JobPage { jobs: found, total: hits, scanned: std.num.min(scanned, total), more: q.offset + q.limit < hits }
+}
+
+fn count(mut c: redis.Client, base: str, state: drainboard.State) -> i64 needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let commands: Vec<Vec<str>> = match state {
+        .Waiting => [["LLEN", "$base:wait"], ["LLEN", "$base:paused"], ["ZCARD", "$base:prioritized"]]
+        .Active => [["LLEN", "$base:active"]]
+        .Delayed => [["ZCARD", "$base:delayed"]]
+        .Blocked => [["ZCARD", "$base:waiting-children"]]
+        .Completed => [["ZCARD", "$base:completed"]]
+        .Failed => [["ZCARD", "$base:failed"]]
+        _ => []
+    }
+    let sum: i64 = 0
+    for v in pipeline(mut c, commands)? { sum += int_of(v) }
+    sum
+}
+
+fn state_of(mut c: redis.Client, base: str, id: str) -> drainboard.State needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let r = pipeline(mut c, [
+        ["ZSCORE", "$base:completed", id.clone()],
+        ["ZSCORE", "$base:failed", id.clone()],
+        ["ZSCORE", "$base:delayed", id.clone()],
+        ["ZSCORE", "$base:waiting-children", id.clone()],
+        ["LPOS", "$base:active", id.clone()],
+    ])?
+    if !is_nil(r[0]) { return .Completed }
+    if !is_nil(r[1]) { return .Failed }
+    if !is_nil(r[2]) { return .Delayed }
+    if !is_nil(r[3]) { return .Blocked }
+    if !is_nil(r[4]) { .Active } else { .Waiting }
+}
+
+fn child_refs(keys: Vec<str>, state: str) -> Vec<drainboard.Ref> {
+    let out: Vec<drainboard.Ref> = []
+    for key in keys {
+        let parts = key.split(":")
+        if parts.len() < 3 { continue }
+        let id = std.text.join(parts.slice(2, parts.len()), ":")
+        out.push(drainboard.Ref { queue: parts[1].clone(), id: id, state: state.clone(), name: "" })
+    }
+    out
+}
+
+pub fn job(config: Config, queue: str, id: str) -> drainboard.Job needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let base = "${config.prefix}:$queue"
+    let r = pipeline(mut c, [
+        ["HGETALL", "$base:$id"],
+        ["LRANGE", "$base:$id:logs", "-500", "-1"],
+        ["SRANDMEMBER", "$base:$id:dependencies", "100"],
+        ["HGETALL", "$base:$id:processed"],
+        ["ZRANGE", "$base:$id:unsuccessful", "0", "99"],
+    ])?
+    let fields = pairs_of(r[0])
+    if pick(fields, "timestamp").is_empty() { fail drainboard.fault(.NotFound, "Job $id is not in $queue. It may have been removed after it finished.") }
+    let found = job_from(queue, id, state_of(mut c, base, id)?, fields)
+    found.result = drainboard.json_or_text(pick(fields, "returnvalue"))
+    found.options = drainboard.json_or_text(pick(fields, "opts"))
+    found.progress = drainboard.json_or_text(pick(fields, "progress"))
+    found.logs = texts_of(r[1])
+    let children = child_refs(texts_of(r[2]), "")
+    for ref in child_refs([p.0.clone() for p in pairs_of(r[3])], "completed") { children.push(ref.clone()) }
+    for ref in child_refs(texts_of(r[4]), "failed") { children.push(ref.clone()) }
+    found.children = children
+    found.failures = failures(pick(fields, "stacktrace"), found.attempts)
+    found
+}
+
+fn failures(raw: str, attempts: i64) -> Vec<drainboard.Failure> {
+    let stacks = std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<drainboard.Failure> = []
+    let first = std.num.max(attempts - stacks.len().to_i64(), 0)
+    for i in 0..stacks.len() {
+        out.push(drainboard.Failure { at: .None, attempt: first + i.to_i64() + 1, message: drainboard.first_line(stacks[i]), stack: stacks[i].clone() })
+    }
+    out
+}
+
+pub fn schedules(config: Config, names: Vec<str>) -> Vec<drainboard.Schedule> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let listed = pipeline(mut c, [["ZRANGE", "${config.prefix}:$n:repeat", "0", "499", "WITHSCORES"] for n in names])?
+    let out: Vec<drainboard.Schedule> = []
+    for i in 0..names.len() {
+        let rows: Vec<(str, i64)> = scored(listed[i])
+        let details = pipeline(mut c, [["HGETALL", "${config.prefix}:${names[i]}:repeat:${row.0}"] for row in rows])?
+        for k in 0..rows.len() {
+            let f = pairs_of(details[k])
+            let every = number(pick(f, "every"))
+            out.push(drainboard.Schedule {
+                queue: names[i].clone(),
+                id: rows[k].0.clone(),
+                name: if pick(f, "name").is_empty() { rows[k].0.clone() } else { pick(f, "name") },
+                pattern: pick(f, "pattern"),
+                every_ms: every,
+                zone: pick(f, "tz"),
+                next_run: .Some(rows[k].1),
+                last_run: if every > 0 { .Some(rows[k].1 - every) } else { .None },
+                data: drainboard.json_or_text(pick(f, "data")),
+            })
+        }
+    }
+    out
+}
+
+fn scored(v: redis.Value) -> Vec<(str, i64)> {
+    let .Array(items) = v else { return [] }
+    let out: Vec<(str, i64)> = []
+    if items.is_empty() { return out }
+    if items[0] is .Array(_) {
+        for item in items {
+            if item is .Array(pair) { out.push((text_of(pair[0]), int_of(pair[1]))) }
+        }
+        return out
+    }
+    for p in pairs_of(v) { out.push((p.0.clone(), number(p.1))) }
+    out
+}
+
+pub struct Tracker { pub ready: Map<str, i64>, pub started: Map<str, i64> }
+
+pub fn Tracker.new() -> Tracker { Tracker { ready: Map.new(), started: Map.new() } }
+
+fn remember(mut m: Map<str, i64>, key: str, at: i64) {
+    if m.len() > 100_000 { m = Map.new() }
+    m.insert(key.clone(), at)
+}
+
+fn taken(mut m: Map<str, i64>, key: str) -> Option<i64> { m.remove(key) }
+
+pub fn events(config: Config, names: Vec<str>, cursor: str, mut tracker: Tracker) -> drainboard.Events needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let seen = std.json.decode<Map<str, str>>(cursor) catch { std.json.Bad { .. } => Map.new<str, str>() }
+    let next: Map<str, str> = Map.new()
+    let out: Vec<drainboard.Event> = []
+    for name in names {
+        let base = "${config.prefix}:$name"
+        let last = seen.lookup(name) ?? "0-0"
+        let rounds: u64 = 0
+        while rounds < 20 {
+            rounds += 1
+            let .Array(entries) = command(mut c, ["XRANGE", "$base:events", "($last", "+", "COUNT", "$EVENT_BATCH"])? else { break }
+            let failed: Vec<u64> = []
+            for entry in entries {
+                let .Array(parts) = entry else { continue }
+                last = text_of(parts[0])
+                let at = number(last[0..last.find("-") ?? last.len()])
+                let f = pairs_of(parts[1])
+                let id = pick(f, "jobId")
+                let key = "$name:$id"
+                match pick(f, "event") {
+                    "added" => remember(mut tracker.ready, key, at)
+                    "waiting" | "delayed" => {
+                        if tracker.started.contains(key) && pick(f, "prev") != "failed" {
+                            let _ = taken(mut tracker.started, key)
+                            out.push(drainboard.Event { queue: name.clone(), kind: .Retried, at: at, job_id: id.clone() })
+                        }
+                        if pick(f, "event") == "waiting" { remember(mut tracker.ready, key, at) } else { let _ = taken(mut tracker.ready, key) }
+                    }
+                    "active" => remember(mut tracker.started, key, at)
+                    "completed" | "failed" => {
+                        let ok = pick(f, "event") == "completed"
+                        let started = taken(mut tracker.started, key)
+                        let ready = taken(mut tracker.ready, key)
+                        if !ok { failed.push(out.len()) }
+                        out.push(drainboard.Event {
+                            queue: name.clone(),
+                            kind: if ok { .Completed } else { .Failed },
+                            at: at,
+                            job_id: id.clone(),
+                            run_ms: between(started, .Some(at)),
+                            wait_ms: between(ready, started),
+                            message: pick(f, "failedReason"),
+                        })
+                    }
+                    _ => ()
+                }
+            }
+            let details = pipeline(mut c, [["HMGET", "$base:${out[i].job_id}", "name", "stacktrace"] for i in failed])?
+            for k in 0..failed.len() {
+                let parts = texts_of(details[k])
+                if parts.len() < 2 { continue }
+                let stacks = std.json.decode<Vec<str>>(parts[1]) catch { std.json.Bad { .. } => [] }
+                out[failed[k]].name = parts[0].clone()
+                if !stacks.is_empty() { out[failed[k]].stack = stacks[stacks.len() - 1].clone() }
+            }
+            if entries.len() < EVENT_BATCH { break }
+        }
+        next.insert(name.clone(), last)
+    }
+    drainboard.Events { events: out, cursor: std.json.encode(next) }
+}
+
+fn between(from: Option<i64>, to: Option<i64>) -> Option<i64> {
+    let .Some(a) = from else { return .None }
+    let .Some(b) = to else { return .None }
+    if b >= a { .Some(b - a) } else { .None }
+}
+
+struct Scripts { v6: bool, base: str }
+
+fn Scripts.key(s: Scripts, name: str) -> str { "${s.base}:$name" }
+
+fn run(mut c: redis.Client, script: str, keys: Vec<str>, move args: Vec<redis.Arg>) -> redis.Value needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let all: Vec<redis.Arg> = [.Str("EVAL"), .Str(script.clone()), .Uint(keys.len())]
+    for k in keys { all.push(.Str(k.clone())) }
+    for a in move args { all.push(a) }
+    c.cmd(all) catch { e => fail broken(e) }
+}
+
+fn refused(code: i64, id: str) -> drainboard.Fault {
+    match code {
+        -1 => drainboard.fault(.NotFound, "Job $id no longer exists")
+        -2 => drainboard.fault(.Conflict, "Job $id is locked by a worker")
+        -3 => drainboard.fault(.Conflict, "Job $id has already left that state")
+        -8 => drainboard.fault(.Conflict, "Job $id belongs to a schedule. Remove the schedule instead")
+        _ => drainboard.fault(.Conflict, "BullMQ refused the change to job $id (code $code)")
+    }
+}
+
+fn retry(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let state = state_of(mut c, s.base, id)?
+    if !(state is .Failed | .Completed) { fail refused(-3, id) }
+    let name = if state is .Failed { "failed" } else { "completed" }
+    let middle: Vec<str> = if s.v6 { [s.key("active"), s.key("marker"), s.key("prioritized"), s.key("pc")] } else { [s.key("paused"), s.key("active"), s.key("marker")] }
+    let keys: Vec<str> = [s.key(id), s.key("events"), s.key(name), s.key("wait"), s.key("meta")]
+    for k in move middle { keys.push(k) }
+    let script = if s.v6 { drainboard.lua.REPROCESS_JOB_V6 } else { drainboard.lua.REPROCESS_JOB_V5 }
+    let field = if state is .Failed { "failedReason" } else { "returnvalue" }
+    let code = int_of(run(mut c, script, keys, [.Str(id.clone()), .Str("LPUSH"), .Str(field), .Str(name), .Str("1"), .Str("1")])?)
+    if code != 1 { fail refused(code, id) }
+}
+
+fn promote(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let keys = [s.key(k) for k in ["delayed", "wait", "paused", "meta", "prioritized", "active", "pc", "events", "marker"]]
+    let script = if s.v6 { drainboard.lua.PROMOTE_V6 } else { drainboard.lua.PROMOTE_V5 }
+    let code = int_of(run(mut c, script, keys, [.Str(s.key("")), .Str(id.clone())])?)
+    if code < 0 { fail refused(code, id) }
+}
+
+fn remove(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let script = if s.v6 { drainboard.lua.REMOVE_JOB_V6 } else { drainboard.lua.REMOVE_JOB_V5 }
+    let code = int_of(run(mut c, script, [s.key(id), s.key("repeat")], [.Str(id.clone()), .Str("1"), .Str(s.key(""))])?)
+    if code == 0 { fail refused(-2, id) }
+    if code < 0 { fail refused(code, id) }
+}
+
+fn edit(mut c: redis.Client, s: Scripts, id: str, data: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let script = if s.v6 { drainboard.lua.UPDATE_DATA_V6 } else { drainboard.lua.UPDATE_DATA_V5 }
+    let code = int_of(run(mut c, script, [s.key(id)], [.Str(data.clone())])?)
+    if code < 0 { fail refused(code, id) }
+}
+
+fn remove_schedule(mut c: redis.Client, s: Scripts, id: str) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let script = if s.v6 { drainboard.lua.REMOVE_JOB_SCHEDULER_V6 } else { drainboard.lua.REMOVE_JOB_SCHEDULER_V5 }
+    let code = int_of(run(mut c, script, [s.key("repeat"), s.key("delayed"), s.key("events")], [.Str(id.clone()), .Str(s.key(""))])?)
+    if code != 0 { fail drainboard.fault(.NotFound, "Schedule $id no longer exists") }
+}
+
+fn set_paused(mut c: redis.Client, s: Scripts, paused: bool) needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let ends = if paused { ["wait", "paused"] } else { ["paused", "wait"] }
+    let keys: Vec<str> = [s.key(ends[0]), s.key(ends[1])]
+    for k in ["meta", "prioritized", "events", "delayed", "marker"] { keys.push(s.key(k)) }
+    let script = if s.v6 { drainboard.lua.PAUSE_V6 } else { drainboard.lua.PAUSE_V5 }
+    let _ = run(mut c, script, keys, [.Str(if paused { "paused" } else { "resumed" }), .Str("1")])?
+}
+
+fn retry_all(mut c: redis.Client, s: Scripts) -> i64 needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let before = count(mut c, s.base, .Failed)?
+    let now = std.time.wall_ns() / 1_000_000
+    let names: Vec<str> = ["", "events", "failed", "wait", "paused", "meta", "active", "marker"]
+    if s.v6 {
+        names.push("prioritized")
+        names.push("pc")
+    }
+    let keys = [s.key(k) for k in names]
+    let script = if s.v6 { drainboard.lua.MOVE_JOBS_TO_WAIT_V6 } else { drainboard.lua.MOVE_JOBS_TO_WAIT_V5 }
+    let rounds: u64 = 0
+    while rounds < 1000 {
+        rounds += 1
+        if int_of(run(mut c, script, keys, [.Str("1000"), .Str("$now"), .Str("failed")])?) == 0 { break }
+    }
+    before
+}
+
+fn clean(mut c: redis.Client, s: Scripts, state: drainboard.State) -> i64 needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let sets: Vec<str> = match state {
+        .Completed => ["completed"]
+        .Failed => ["failed"]
+        .Delayed => ["delayed"]
+        .Waiting => ["wait", "paused", "prioritized"]
+        _ => fail drainboard.fault(.Unsupported, "BullMQ can clean waiting, delayed, completed and failed jobs")
+    }
+    let now = std.time.wall_ns() / 1_000_000
+    let script = if s.v6 { drainboard.lua.CLEAN_JOBS_IN_SET_V6 } else { drainboard.lua.CLEAN_JOBS_IN_SET_V5 }
+    let removed: i64 = 0
+    for set in sets {
+        let rounds: u64 = 0
+        while rounds < 1000 {
+            rounds += 1
+            let .Array(ids) = run(mut c, script, [s.key(set), s.key("events"), s.key("repeat")], [.Str(s.key("")), .Str("$now"), .Str("1000"), .Str(set.clone())])? else { break }
+            removed += ids.len().to_i64()
+            if ids.len() < 1000 { break }
+        }
+    }
+    removed
+}
+
+fn enqueue(mut c: redis.Client, s: Scripts, a: drainboard.Action) -> str needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let packed = pack_job(s, a, std.time.wall_ns() / 1_000_000) catch { msgpack.Error { .. } => fail drainboard.fault(.Invalid, "That job cannot be encoded") }
+    let delayed = a.delay_ms > 0
+    let names: Vec<str> = if delayed {
+        ["marker", "meta", "id", "delayed", "completed", "events"]
+    } else if a.priority > 0 {
+        ["marker", "meta", "id", "prioritized", "delayed", "completed", "active", "events", "pc"]
+    } else {
+        ["wait", "paused", "meta", "id", "completed", "delayed", "active", "events", "marker"]
+    }
+    let script = match (s.v6, delayed, a.priority > 0) {
+        (true, true, _) => drainboard.lua.ADD_DELAYED_JOB_V6
+        (true, false, true) => drainboard.lua.ADD_PRIORITIZED_JOB_V6
+        (true, false, false) => drainboard.lua.ADD_STANDARD_JOB_V6
+        (false, true, _) => drainboard.lua.ADD_DELAYED_JOB_V5
+        (false, false, true) => drainboard.lua.ADD_PRIORITIZED_JOB_V5
+        (false, false, false) => drainboard.lua.ADD_STANDARD_JOB_V5
+    }
+    let data = if a.data.is_empty() { "{}" } else { a.data.clone() }
+    let made = run(mut c, script, [s.key(k) for k in names], [.Bytes(packed.0), .Str(data), .Bytes(packed.1)])?
+    if made is .Int(code) { fail refused(code, a.name) }
+    text_of(made)
+}
+
+fn pack_job(s: Scripts, a: drainboard.Action, now: i64) -> (Vec<u8>, Vec<u8>) fails { msgpack.Error } {
+    let head = msgpack.Writer.with_capacity(256)
+    head.write_array_len(10)
+    head.write_str(s.key(""))?
+    head.write_str("")?
+    head.write_str(a.name)?
+    head.write_int64(now)
+    for _ in 0..6 { head.write_nil() }
+    let opts = msgpack.Writer.with_capacity(64)
+    opts.write_map_len(3)
+    opts.write_str("attempts")?
+    opts.write_int64(std.num.max(a.attempts, 1))
+    opts.write_str("delay")?
+    opts.write_int64(a.delay_ms)
+    opts.write_str("priority")?
+    opts.write_int64(a.priority)
+    (head.view_of().to_vec(), opts.view_of().to_vec())
+}
+
+fn each(mut c: redis.Client, s: Scripts, a: drainboard.Action) -> drainboard.ActionResult needs { drainboard.Wire, tls.Tls } {
+    let out = drainboard.ActionResult {}
+    for id in a.ids {
+        let done = try {
+            match a.kind {
+                .Retry => retry(mut c, s, id)?
+                .Promote => promote(mut c, s, id)?
+                .Remove => remove(mut c, s, id)?
+                .RemoveSchedule => remove_schedule(mut c, s, id)?
+                _ => edit(mut c, s, id, a.data)?
+            }
+            Option<str>.None
+        } catch { f => .Some(f.message) }
+        if done is .Some(message) { out.errors.push(drainboard.ActionError { id: id.clone(), message: message }) } else { out.affected += 1 }
+    }
+    out
+}
+
+pub fn act(config: Config, a: drainboard.Action) -> drainboard.ActionResult needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let c = open(config)?
+    defer c.close()
+    let base = "${config.prefix}:${a.queue}"
+    let version = version_of(text_of(command(mut c, ["HGET", "$base:meta", "version"])?))
+    if version.is_empty() { fail drainboard.fault(.NotFound, "There is no queue named ${a.queue}") }
+    if !writable(version) { fail drainboard.fault(.Unsupported, "This queue was last opened by BullMQ $version. Drainboard changes jobs on 5.58+ and 6 only") }
+    let s = Scripts { v6: major(version) == 6, base: base }
+    match a.kind {
+        .Retry | .Promote | .Remove | .Edit | .RemoveSchedule => each(mut c, s, a)
+        .Pause => {
+            set_paused(mut c, s, true)?
+            drainboard.ActionResult { affected: 1 }
+        }
+        .Resume => {
+            set_paused(mut c, s, false)?
+            drainboard.ActionResult { affected: 1 }
+        }
+        .RetryAll => drainboard.ActionResult { affected: retry_all(mut c, s)? }
+        .Clean => drainboard.ActionResult { affected: clean(mut c, s, a.state ?? .Completed)? }
+        .Enqueue => drainboard.ActionResult { affected: 1, ids: [enqueue(mut c, s, a)?] }
+        .Cancel => fail drainboard.fault(.Unsupported, "BullMQ cannot cancel a job from outside its worker")
+    }
+}

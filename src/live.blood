@@ -1,0 +1,146 @@
+namespace drainboard
+
+const ATTEMPT_WINDOW: i64 = 300_000
+
+pub struct View {
+    pub name: str,
+    pub info: Info,
+    pub error: str,
+    pub seen_at: Option<i64>,
+    pub names: Vec<str>,
+    pub queues: Vec<QueueNow>,
+    pub recent: Map<str, drainboard.store.Recent>,
+    pub changes: u64,
+}
+
+pub fn View.waiting(name: str) -> View {
+    View {
+        name: name.clone(),
+        info: Info { kind: "", version: "", states: [], actions: [], schedules: false, note: "" },
+        error: "Connecting",
+        seen_at: .None,
+        names: [],
+        queues: [],
+        recent: Map.new(),
+        changes: 0,
+    }
+}
+
+struct Tries { since: i64, count: i64 }
+
+struct Shared { views: Vec<View>, tries: Map<str, Tries>, code: str }
+
+fn shared(names: Vec<str>, code: str) -> std.sync.Mutex<Shared> {
+    std.sync.Mutex.new(Shared { views: [View.waiting(n) for n in names], tries: Map.new(), code: code.clone() })
+}
+
+pub shareable service Live {
+    fn views() -> Vec<View>;
+    fn view(name: str) -> Option<View>;
+    fn put(move v: View);
+    fn changed(name: str, queues: Vec<QueueNow>);
+    fn code() -> str;
+    fn take_code();
+    fn may_try(who: str, now: i64) -> bool;
+}
+
+pub layer LiveOf(names: Vec<str>, code: str): Live {
+    let held: std.sync.Mutex<Shared> = shared(names, code)
+
+    fn views() -> Vec<View> { held.with { mut s => s.views.clone() } }
+    fn view(name: str) -> Option<View> {
+        held.with { mut s =>
+            let found: Option<View> = .None
+            for v in s.views { if v.name == name { found = .Some(v.clone()) } }
+            found
+        }
+    }
+    fn put(move v: View) {
+        held.with { mut s =>
+            for i in 0..s.views.len() {
+                if s.views[i].name != v.name { continue }
+                let next = v.clone()
+                if s.views[i].changes != v.changes {
+                    next.queues = s.views[i].queues.clone()
+                    next.changes = s.views[i].changes
+                }
+                s.views[i] = next
+            }
+        }
+    }
+    fn changed(name: str, queues: Vec<QueueNow>) {
+        held.with { mut s =>
+            for i in 0..s.views.len() {
+                if s.views[i].name != name { continue }
+                s.views[i].queues = queues.clone()
+                s.views[i].changes += 1
+            }
+        }
+    }
+    fn code() -> str { held.with { mut s => s.code.clone() } }
+    fn take_code() { held.with { mut s => s.code = "" } }
+    fn may_try(who: str, now: i64) -> bool {
+        held.with { mut s =>
+            if s.tries.len() > 10_000 { s.tries = Map.new() }
+            let t = s.tries.lookup(who) ?? Tries { since: now, count: 0 }
+            if now - t.since > ATTEMPT_WINDOW { t = Tries { since: now, count: 0 } }
+            t.count += 1
+            let allowed = t.count <= 10
+            s.tries.insert(who.clone(), t)
+            allowed
+        }
+    }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+fn collect_once(source: Source, mut view: View, mut tracker: drainboard.bullmq.Tracker, rescan: bool) needs { Reach, sql.Db } fails { Fault, sql.Error } {
+    if rescan { view.names = source.discover()? }
+    let queues = source.snapshot(view.names)?
+    if !(source.origin is .BullMq(_)) { view.names = [q.name.clone() for q in queues] }
+    if rescan || view.seen_at is .None { view.info = source.info(view.names)? }
+    let now = now_ms()
+    let batch = source.events(view.names, drainboard.store.cursor(source.name)?, mut tracker)?
+    drainboard.store.record(source.name, batch, queues, now)?
+    view.queues = queues
+    view.recent = drainboard.store.recent(source.name, now)?
+    view.error = ""
+    view.seen_at = .Some(now)
+}
+
+pub fn collect(sources: Vec<Source>, at: u64, stop: std.sync.Atomic<bool>) needs { Reach, sql.Db, Live, std.sys.Stdio } {
+    let view = View.waiting(sources[at].name)
+    let tracker = drainboard.bullmq.Tracker.new()
+    let round: u64 = 0
+    while !stop.load(.Acquire) {
+        if Live.view(view.name) is .Some(held) { view.changes = held.changes }
+        let failed = try {
+            collect_once(sources[at], mut view, mut tracker, round % 15 == 0)?
+            ""
+        } catch {
+            Fault { message, .. } => message
+            e => "Could not write history: $e"
+        }
+        if !failed.is_empty() {
+            if view.error != failed { std.sys.Stdio.eprintln("${sources[at].name}: $failed") }
+            view.error = failed
+            round = 0
+        } else { round += 1 }
+        Live.put(view.clone())
+        for _ in 0..20 {
+            if stop.load(.Acquire) { return }
+            let _ = try std.tasks.sleep(std.time.millis(100))
+        }
+    }
+}
+
+pub fn sweep(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let beats: u64 = 0
+    while !stop.load(.Acquire) {
+        if beats % 36_000 == 0 {
+            if (try drainboard.store.prune(now_ms())) is .Err(e) { std.sys.Stdio.eprintln("Could not prune history: $e") }
+        }
+        beats += 1
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+}

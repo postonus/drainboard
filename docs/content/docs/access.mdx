@@ -1,0 +1,16 @@
+---
+title: People and tokens
+description: Roles, API tokens and the audit log.
+---
+
+| Role | Can |
+| --- | --- |
+| Viewer | See everything on the board |
+| Operator | Also change jobs and triage errors |
+| Admin | Also manage people and tokens, and read the audit log |
+
+Admins add people and tokens under **Settings**. A token is shown once; Drainboard keeps only its hash. Removing a person ends their sessions at once, and there is always at least one admin.
+
+Passwords are stored with Argon2id. After ten failed tries for a name in five minutes, that name has to wait.
+
+The audit log records who changed what for one year: job actions, error triage, and changes to people and tokens. It never contains payloads.

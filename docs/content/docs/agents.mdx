@@ -1,0 +1,49 @@
+---
+title: Agents and scripts
+description: Let an agent find a failing job, read the stack trace and retry it.
+---
+
+## MCP
+
+Drainboard serves the Model Context Protocol at `/mcp`. Create a token under **Settings**, then add the server to your client. For Claude Code:
+
+```sh
+claude mcp add --transport http drainboard http://127.0.0.1:7777/mcp \
+  --header "Authorization: Bearer drain_..."
+```
+
+Then ask something like "what is failing in the shop queues, and why?"
+
+The agent can only do what its token's role allows. Give it a viewer token to look, or an operator token to fix. A read-only server does not offer the tools that change jobs at all.
+
+| Tool | Does |
+| --- | --- |
+| `list_sources`, `list_queues` | Shows what is connected and how it is doing |
+| `list_errors`, `get_error` | Finds failures by cause, with stack traces |
+| `list_jobs`, `get_job`, `find_job` | Reads jobs |
+| `get_metrics`, `list_schedules` | Reads history and schedules |
+| `run_action`, `retry_error` | Changes jobs and queues |
+| `set_error_status` | Resolves, ignores or reopens an error |
+
+## Command line
+
+The same binary talks to a running board and prints JSON:
+
+```sh
+export DRAINBOARD_URL=http://127.0.0.1:7777
+export DRAINBOARD_TOKEN=drain_...
+
+drainboard get /errors
+drainboard get "/queues/shop/emails/jobs?state=failed" | jq '.jobs[].id'
+drainboard post /actions/shop '{"type":"retry_all","queue":"emails"}'
+```
+
+It exits with 1 when the board answers with an error.
+
+## OpenAPI
+
+Every running board serves its contract at `/openapi.yaml`. The dashboard uses that same API, so anything you can click, you can script.
+
+## These docs
+
+Add `.md` to any page address here to get it as Markdown. [`/llms.txt`](/llms.txt) lists every page.

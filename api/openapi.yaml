@@ -1,0 +1,431 @@
+openapi: 3.1.0
+info:
+  title: Drainboard API
+  version: 0.1.0
+  license: { name: Apache-2.0, identifier: Apache-2.0 }
+  description: >-
+    One API for every job queue. The dashboard, the CLI and the MCP server all use it.
+    Send an API token as `Authorization: Bearer <token>`, or sign in and use the session cookie.
+servers: [{ url: /api/v1 }]
+security: [{ token: [] }, { session: [] }]
+tags:
+  - { name: Queues }
+  - { name: Jobs }
+  - { name: Errors }
+  - { name: Schedules }
+  - { name: Access }
+paths:
+  /me:
+    get:
+      tags: [Access]
+      operationId: getMe
+      summary: Who is signed in and what this server allows
+      security: []
+      responses: { '200': { $ref: '#/components/responses/Me' } }
+  /setup:
+    post:
+      tags: [Access]
+      operationId: setup
+      summary: Create the first admin with the code printed at startup
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Setup' } } } }
+      responses: { '200': { $ref: '#/components/responses/Me' }, default: { $ref: '#/components/responses/Problem' } }
+  /login:
+    post:
+      tags: [Access]
+      operationId: login
+      summary: Sign in with a name and password
+      security: []
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Login' } } } }
+      responses: { '200': { $ref: '#/components/responses/Me' }, default: { $ref: '#/components/responses/Problem' } }
+  /logout:
+    post:
+      tags: [Access]
+      operationId: logout
+      summary: End this session
+      responses: { '204': { description: Signed out } }
+  /sources:
+    get:
+      tags: [Queues]
+      operationId: listSources
+      summary: List connected queue systems
+      responses:
+        '200': { description: Sources, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Source' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /queues:
+    get:
+      tags: [Queues]
+      operationId: listQueues
+      summary: List queues across every source
+      parameters: [{ name: source, in: query, schema: { type: string } }]
+      responses:
+        '200': { description: Queues, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Queue' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /queues/{source}/{queue}/jobs:
+    parameters: [{ $ref: '#/components/parameters/Source' }, { $ref: '#/components/parameters/Queue' }]
+    get:
+      tags: [Jobs]
+      operationId: listJobs
+      summary: List or search the jobs in one state
+      parameters:
+        - { name: state, in: query, required: true, schema: { $ref: '#/components/schemas/State' } }
+        - { name: search, in: query, description: 'Text to find in the job name, payload or error', schema: { type: string } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200': { description: Jobs, content: { application/json: { schema: { $ref: '#/components/schemas/JobPage' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /jobs/{source}/{queue}/{id}:
+    parameters:
+      - { $ref: '#/components/parameters/Source' }
+      - { $ref: '#/components/parameters/Queue' }
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [Jobs]
+      operationId: getJob
+      summary: Get one job with its payload, failures, logs and relatives
+      responses:
+        '200': { description: Job, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /search:
+    get:
+      tags: [Jobs]
+      operationId: findJob
+      summary: Find a job by exact id in every queue
+      parameters: [{ name: id, in: query, required: true, schema: { type: string, minLength: 1 } }]
+      responses:
+        '200': { description: Matches, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/JobMatch' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /actions/{source}:
+    parameters: [{ $ref: '#/components/parameters/Source' }]
+    post:
+      tags: [Jobs]
+      operationId: runAction
+      summary: Change jobs or a queue
+      description: >-
+        Needs the operator role, and a server started with `--allow-actions`.
+        `clean` and `remove` delete jobs for good. `clean` needs a `state`; BullMQ accepts
+        waiting, delayed, completed and failed. `retry_all` always acts on failed jobs.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Action' } } } }
+      responses:
+        '200': { description: Result, content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /metrics:
+    get:
+      tags: [Queues]
+      operationId: getMetrics
+      summary: Throughput, latency and depth over time
+      parameters:
+        - { name: source, in: query, schema: { type: string } }
+        - { name: queue, in: query, description: Needs source, schema: { type: string } }
+        - { name: range, in: query, schema: { type: string, enum: [1h, 6h, 24h, 7d, 30d], default: 1h } }
+      responses:
+        '200': { description: Metrics, content: { application/json: { schema: { $ref: '#/components/schemas/Metrics' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /errors:
+    get:
+      tags: [Errors]
+      operationId: listErrors
+      summary: List failures grouped by cause
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/ErrorStatus' } }
+        - { name: source, in: query, schema: { type: string } }
+        - { name: queue, in: query, schema: { type: string } }
+        - { name: search, in: query, schema: { type: string } }
+      responses:
+        '200': { description: Error groups, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/ErrorGroup' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /errors/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Errors]
+      operationId: getError
+      summary: Get one error group with its stack and recent jobs
+      responses:
+        '200': { description: Error group, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorDetail' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+    patch:
+      tags: [Errors]
+      operationId: updateError
+      summary: Resolve, ignore or reopen an error group
+      description: A resolved group opens again when the same failure returns. An ignored group stays ignored.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [status], properties: { status: { $ref: '#/components/schemas/ErrorStatus' } } } } }
+      responses:
+        '200': { description: Error group, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorDetail' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /errors/{id}/retry:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    post:
+      tags: [Errors]
+      operationId: retryError
+      summary: Retry the recent failed jobs in a group
+      responses:
+        '200': { description: Result, content: { application/json: { schema: { $ref: '#/components/schemas/ActionResult' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /schedules:
+    get:
+      tags: [Schedules]
+      operationId: listSchedules
+      summary: List recurring schedules across every source
+      responses:
+        '200': { description: Schedules, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Schedule' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /users:
+    get:
+      tags: [Access]
+      operationId: listUsers
+      summary: List users
+      responses:
+        '200': { description: Users, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/User' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [Access]
+      operationId: createUser
+      summary: Add a user
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewUser' } } } }
+      responses:
+        '201': { description: User, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /users/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      tags: [Access]
+      operationId: updateUser
+      summary: Change a role
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [role], properties: { role: { $ref: '#/components/schemas/Role' } } } } }
+      responses:
+        '200': { description: User, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+    delete:
+      tags: [Access]
+      operationId: deleteUser
+      summary: Remove a user and end their sessions
+      responses: { '204': { description: Removed }, default: { $ref: '#/components/responses/Problem' } }
+  /tokens:
+    get:
+      tags: [Access]
+      operationId: listTokens
+      summary: List API tokens
+      responses:
+        '200': { description: Tokens, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Token' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+    post:
+      tags: [Access]
+      operationId: createToken
+      summary: Create an API token. The secret is returned once
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/NewToken' } } } }
+      responses:
+        '201': { description: Token, content: { application/json: { schema: { $ref: '#/components/schemas/CreatedToken' } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /tokens/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    delete:
+      tags: [Access]
+      operationId: deleteToken
+      summary: Revoke an API token
+      responses: { '204': { description: Revoked }, default: { $ref: '#/components/responses/Problem' } }
+  /audit:
+    get:
+      tags: [Access]
+      operationId: listAudit
+      summary: List who changed what, newest first
+      parameters: [{ name: before, in: query, description: Return entries older than this id, schema: { type: integer } }]
+      responses:
+        '200': { description: Entries, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+components:
+  securitySchemes:
+    token: { type: http, scheme: bearer }
+    session: { type: apiKey, in: cookie, name: drainboard_session }
+  parameters:
+    Source: { name: source, in: path, required: true, schema: { type: string } }
+    Queue: { name: queue, in: path, required: true, schema: { type: string } }
+    Id: { name: id, in: path, required: true, schema: { type: integer } }
+  responses:
+    Me: { description: Session, content: { application/json: { schema: { $ref: '#/components/schemas/Me' } } } }
+    Problem: { description: Something went wrong, content: { application/json: { schema: { $ref: '#/components/schemas/Problem' } } } }
+  schemas:
+    Problem:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [invalid, unauthenticated, forbidden, read_only, not_found, conflict, unsupported, unreachable, rate_limited, internal] }
+        message: { type: string }
+    Role: { type: string, enum: [viewer, operator, admin], description: 'Viewers read. Operators also run actions and triage errors. Admins also manage access' }
+    State: { type: string, enum: [waiting, active, delayed, retrying, blocked, completed, failed, cancelled] }
+    ActionType: { type: string, enum: [retry, promote, cancel, remove, edit, enqueue, pause, resume, retry_all, clean, remove_schedule] }
+    ErrorStatus: { type: string, enum: [open, resolved, ignored] }
+    Time: { type: integer, format: int64, description: Milliseconds since 1970 UTC }
+    Me:
+      type: object
+      required: [user, setupRequired, actions, demo, version]
+      properties:
+        user: { anyOf: [{ type: object, required: [name, role], properties: { name: { type: string }, role: { $ref: '#/components/schemas/Role' } } }, { type: 'null' }] }
+        setupRequired: { type: boolean }
+        actions: { type: boolean, description: False when the server runs read-only }
+        demo: { type: boolean }
+        version: { type: string }
+    Setup: { type: object, required: [code, name, password], properties: { code: { type: string }, name: { type: string, minLength: 1, maxLength: 64 }, password: { type: string, minLength: 10, maxLength: 256 } } }
+    Login: { type: object, required: [name, password], properties: { name: { type: string }, password: { type: string } } }
+    Source:
+      type: object
+      required: [name, kind, version, healthy, states, actions, schedules, error, note, seenAt]
+      properties:
+        name: { type: string }
+        kind: { type: string, description: 'bullmq, pgboss, http or demo' }
+        version: { type: string }
+        healthy: { type: boolean }
+        states: { type: array, items: { $ref: '#/components/schemas/State' } }
+        actions: { type: array, items: { $ref: '#/components/schemas/ActionType' } }
+        schedules: { type: boolean }
+        error: { type: string, description: Why the source is unhealthy. Empty when healthy }
+        note: { type: string }
+        seenAt: { anyOf: [{ $ref: '#/components/schemas/Time' }, { type: 'null' }] }
+    Counts:
+      type: object
+      required: [waiting, active, delayed, retrying, blocked, completed, failed, cancelled]
+      properties: { waiting: { type: integer }, active: { type: integer }, delayed: { type: integer }, retrying: { type: integer }, blocked: { type: integer }, completed: { type: integer }, failed: { type: integer }, cancelled: { type: integer } }
+    Queue:
+      type: object
+      required: [source, name, paused, counts, oldestWaiting, recent]
+      properties:
+        source: { type: string }
+        name: { type: string }
+        paused: { type: boolean }
+        counts: { $ref: '#/components/schemas/Counts' }
+        oldestWaiting: { anyOf: [{ $ref: '#/components/schemas/Time' }, { type: 'null' }] }
+        recent:
+          type: object
+          description: The last hour
+          required: [completed, failed, runP95, spark]
+          properties:
+            completed: { type: integer }
+            failed: { type: integer }
+            runP95: { type: [integer, 'null'], description: Milliseconds }
+            spark: { type: array, items: { type: integer }, description: Finished jobs in each of the last 12 five-minute steps }
+    Ref: { type: object, required: [queue, id, state, name], properties: { queue: { type: string }, id: { type: string }, state: { type: string }, name: { type: string } } }
+    Failure: { type: object, required: [at, attempt, message, stack], properties: { at: { type: [integer, 'null'] }, attempt: { type: integer }, message: { type: string }, stack: { type: string } } }
+    Job:
+      type: object
+      required: [queue, id, name, state, priority, attempts, maxAttempts, createdAt, runAt, startedAt, finishedAt, error, data, result, options, progress, failures, logs, worker, parent, children]
+      properties:
+        queue: { type: string }
+        id: { type: string }
+        name: { type: string }
+        state: { $ref: '#/components/schemas/State' }
+        priority: { type: integer }
+        attempts: { type: integer }
+        maxAttempts: { type: integer }
+        createdAt: { type: [integer, 'null'] }
+        runAt: { type: [integer, 'null'], description: When a delayed or retrying job becomes ready }
+        startedAt: { type: [integer, 'null'] }
+        finishedAt: { type: [integer, 'null'] }
+        error: { type: string }
+        data: { description: 'Payload. Sensitive fields are replaced with "[redacted]"' }
+        result: {}
+        options: {}
+        progress: {}
+        failures: { type: array, items: { $ref: '#/components/schemas/Failure' } }
+        logs: { type: array, items: { type: string } }
+        worker: { type: string }
+        parent: { anyOf: [{ $ref: '#/components/schemas/Ref' }, { type: 'null' }] }
+        children: { type: array, items: { $ref: '#/components/schemas/Ref' } }
+    JobPage:
+      type: object
+      required: [jobs, total, scanned, more]
+      properties:
+        jobs: { type: array, items: { $ref: '#/components/schemas/Job' }, description: 'Lists leave result, options, progress, failures, logs and children empty' }
+        total: { type: integer, description: 'Jobs in this state, or matches found when searching' }
+        scanned: { type: integer, description: Jobs a search examined before it stopped. 0 when not searching }
+        more: { type: boolean }
+    JobMatch: { type: object, required: [source, job], properties: { source: { type: string }, job: { $ref: '#/components/schemas/Job' } } }
+    Action:
+      type: object
+      required: [type, queue]
+      properties:
+        type: { $ref: '#/components/schemas/ActionType' }
+        queue: { type: string }
+        ids: { type: array, maxItems: 1000, items: { type: string }, description: 'Job ids for retry, promote, cancel, remove and edit. Schedule ids for remove_schedule' }
+        state: { $ref: '#/components/schemas/State' }
+        name: { type: string, description: Job name for enqueue }
+        data: { description: Payload for enqueue and edit }
+        delayMs: { type: integer, minimum: 0 }
+        priority: { type: integer, minimum: 0 }
+        attempts: { type: integer, minimum: 0, maximum: 1000 }
+    ActionResult:
+      type: object
+      required: [affected, ids, errors]
+      properties:
+        affected: { type: integer }
+        ids: { type: array, items: { type: string }, description: Jobs created by enqueue }
+        errors: { type: array, items: { type: object, required: [id, message], properties: { id: { type: string }, message: { type: string } } } }
+    Metrics:
+      type: object
+      required: [stepMs, points, totals]
+      properties:
+        stepMs: { type: integer }
+        points:
+          type: array
+          items:
+            type: object
+            required: [at, completed, failed, retried, runP50, runP95, waitP95, waiting, active, delayed]
+            properties:
+              at: { $ref: '#/components/schemas/Time' }
+              completed: { type: integer }
+              failed: { type: integer }
+              retried: { type: integer }
+              runP50: { type: [integer, 'null'] }
+              runP95: { type: [integer, 'null'] }
+              waitP95: { type: [integer, 'null'] }
+              waiting: { type: integer }
+              active: { type: integer }
+              delayed: { type: integer }
+        totals:
+          type: object
+          required: [completed, failed, retried, runP95, waitP95]
+          properties: { completed: { type: integer }, failed: { type: integer }, retried: { type: integer }, runP95: { type: [integer, 'null'] }, waitP95: { type: [integer, 'null'] } }
+    ErrorGroup:
+      type: object
+      required: [id, source, queue, job, message, status, count, firstAt, lastAt, spark]
+      properties:
+        id: { type: integer }
+        source: { type: string }
+        queue: { type: string }
+        job: { type: string }
+        message: { type: string }
+        status: { $ref: '#/components/schemas/ErrorStatus' }
+        count: { type: integer }
+        firstAt: { $ref: '#/components/schemas/Time' }
+        lastAt: { $ref: '#/components/schemas/Time' }
+        spark: { type: array, items: { type: integer }, description: Failures in each of the last 24 hours }
+    ErrorDetail:
+      type: object
+      required: [group, stack, jobs]
+      properties:
+        group: { $ref: '#/components/schemas/ErrorGroup' }
+        stack: { type: string }
+        jobs: { type: array, items: { type: object, required: [id, at, message], properties: { id: { type: string }, at: { $ref: '#/components/schemas/Time' }, message: { type: string } } } }
+    Schedule:
+      type: object
+      required: [source, queue, id, name, pattern, everyMs, zone, nextRun, lastRun, data]
+      properties:
+        source: { type: string }
+        queue: { type: string }
+        id: { type: string }
+        name: { type: string }
+        pattern: { type: string }
+        everyMs: { type: integer }
+        zone: { type: string }
+        nextRun: { type: [integer, 'null'] }
+        lastRun: { type: [integer, 'null'] }
+        data: {}
+    User: { type: object, required: [id, name, role, createdAt], properties: { id: { type: integer }, name: { type: string }, role: { $ref: '#/components/schemas/Role' }, createdAt: { $ref: '#/components/schemas/Time' } } }
+    NewUser: { type: object, required: [name, password, role], properties: { name: { type: string, minLength: 1, maxLength: 64 }, password: { type: string, minLength: 10, maxLength: 256 }, role: { $ref: '#/components/schemas/Role' } } }
+    Token: { type: object, required: [id, name, role, createdAt, usedAt], properties: { id: { type: integer }, name: { type: string }, role: { $ref: '#/components/schemas/Role' }, createdAt: { $ref: '#/components/schemas/Time' }, usedAt: { type: [integer, 'null'] } } }
+    NewToken: { type: object, required: [name, role], properties: { name: { type: string, minLength: 1, maxLength: 64 }, role: { $ref: '#/components/schemas/Role' } } }
+    CreatedToken: { type: object, required: [token, secret], properties: { token: { $ref: '#/components/schemas/Token' }, secret: { type: string } } }
+    AuditEntry: { type: object, required: [id, at, actor, action, target, detail], properties: { id: { type: integer }, at: { $ref: '#/components/schemas/Time' }, actor: { type: string }, action: { type: string }, target: { type: string }, detail: { type: string } } }

@@ -1,0 +1,46 @@
+namespace drainboard.ui
+
+const POLICY: str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+pub struct File { pub path: str, pub kind: str, pub packed: str }
+
+pub struct Asset { path: str, kind: str, gzip: Vec<u8> }
+
+pub fn assets() -> Vec<Asset> fails { std.Malformed } {
+    let out: Vec<Asset> = []
+    for f in files() {
+        out.push(Asset { path: f.path.clone(), kind: f.kind.clone(), gzip: std.enc.base64_decode_vec(std.bytes.of_str(f.packed), .Standard)? })
+    }
+    out
+}
+
+fn position(assets: Vec<Asset>, path: str) -> Option<u64> {
+    for i in 0..assets.len() { if assets[i].path == path { return .Some(i) } }
+    .None
+}
+
+fn unpack(gzip: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let d = std.compress.gzip.Decoder.new()
+    let _ = try d.push_bounded(gzip, 67_108_864, mut out)
+    let _ = try d.finish(mut out)
+    out
+}
+
+pub fn serve(assets: Vec<Asset>, req: http.Request) -> http.Response {
+    let path = std.bytes.to_str(req.path()) catch { std.Malformed { .. } => return http.Response.status(400) }
+    if path.starts_with("/api/") || path == "/mcp" { return http.Response.json(404, drainboard.fault(.NotFound, "There is nothing here")) }
+    let hashed = path.starts_with("/assets/")
+    let exact = position(assets, path)
+    if exact is .None && hashed { return http.Response.status(404) }
+    let at = exact ?? position(assets, "/index.html") ?? return http.Response.text(503, "This build has no dashboard in it. Run: node tools/embed-ui.mjs")
+    let zipped = (req.header("Accept-Encoding") ?? "").contains("gzip")
+    let reply = http.Response.bytes(200, if zipped { assets[at].gzip.clone() } else { unpack(assets[at].gzip) })
+        .with_content_type(assets[at].kind)
+        .with_header("Cache-Control", if hashed { "public, max-age=31536000, immutable" } else { "no-cache" })
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Content-Security-Policy", POLICY)
+    if zipped { reply.with_header("Content-Encoding", "gzip") } else { reply }
+}

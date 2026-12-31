@@ -1,0 +1,32 @@
+---
+title: BullMQ
+description: Connect Redis and see every BullMQ queue in it.
+---
+
+```sh
+drainboard --source shop=bullmq+redis://user:password@redis.internal:6379/0
+```
+
+Use `bullmq+rediss://` for TLS. Drainboard finds the queues by itself and looks for new ones every 30 seconds.
+
+If your app sets a custom `prefix`, add it to the URL:
+
+```sh
+drainboard --source shop="bullmq+redis://127.0.0.1:6379?prefix=myapp"
+```
+
+## Versions
+
+| BullMQ | Read | Change |
+| --- | --- | --- |
+| 6 | Yes | Yes |
+| 5.58 and later | Yes | Yes |
+| Earlier | Yes | No |
+
+Drainboard changes jobs with BullMQ's own Lua scripts, picked per queue from the version that last opened it. Retrying from the board does exactly what `job.retry()` does. The tests run against 5.81.5 and 6.9.11 with real workers.
+
+## Where the numbers come from
+
+Run time, wait time and failures come from the queue's event stream in Redis. BullMQ trims that stream to about 10,000 events, so the first start shows whatever is still there. From then on Drainboard keeps its own history.
+
+"Failed" counts jobs that have used up their attempts. An attempt that will be tried again counts as a retry.

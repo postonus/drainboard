@@ -1,0 +1,24 @@
+---
+title: pg-boss
+description: Connect Postgres and see every pg-boss queue in it.
+---
+
+```sh
+drainboard --source reports=pgboss+postgres://user:password@db.internal:5432/app
+```
+
+If pg-boss runs in its own schema, add it to the URL:
+
+```sh
+drainboard --source reports="pgboss+postgres://user:password@127.0.0.1:5432/app?schema=jobs"
+```
+
+Tested with pg-boss 12.43. The first start reads the last 24 hours of finished jobs.
+
+## Permissions
+
+A read-only board needs `SELECT` on the pg-boss schema. With `--allow-actions` the user also needs `INSERT`, `UPDATE` and `DELETE` there.
+
+## Connection
+
+Postgres must accept TLS 1.3 or a plain connection, with SCRAM passwords. Add `?sslmode=require` to refuse a plain one.

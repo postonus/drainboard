@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "printWidth": 110,
+  "semi": false,
+  "singleQuote": true,
+  "sortImports": {},
+  "sortTailwindcss": {},
+  "ignorePatterns": [
+    "dist",
+    "mock-public",
+    "src/components/charts",
+    "src/components/ui",
+    "src/components/shimmering-text.tsx",
+    "**/*.gen.ts",
+    "pnpm-lock.yaml"
+  ]
+}

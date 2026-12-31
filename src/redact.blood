@@ -1,0 +1,69 @@
+namespace drainboard.redact
+
+pub const HIDDEN: str = "[redacted]"
+const WORDS: [str; 16] = ["password", "passwd", "passphrase", "secret", "token", "apikey", "authorization", "cookie", "credential", "privatekey", "accesskey", "cardnumber", "cvv", "cvc", "ssn", "signature"]
+
+fn sensitive(key: str, extra: Vec<str>) -> bool {
+    let plain = std.text.ascii_lower_str(key).replace("_", "").replace("-", "")
+    for word in WORDS { if plain.contains(word) { return true } }
+    for word in extra { if plain.contains(word) { return true } }
+    false
+}
+
+fn hide(v: std.json.Value, extra: Vec<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                let hidden = sensitive(keys[i], extra) && !(values[i] is .Null | .Bool { .. })
+                out.push(if hidden { std.json.Value.Str { value: HIDDEN } } else { hide(values[i], extra) })
+            }
+            .Object { keys: keys.clone(), values: out }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(hide(items[i], extra)) }
+            .List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+pub fn text(raw: str, extra: Vec<str>) -> str {
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return raw.clone() }
+    hide(v, extra).encode()
+}
+
+fn is_hidden(v: std.json.Value) -> bool { if v.as_str() is .Some(s) { s == HIDDEN } else { false } }
+
+fn fill(edited: std.json.Value, stored: Option<std.json.Value>) -> std.json.Value fails { drainboard.Fault } {
+    if is_hidden(edited) {
+        return stored.clone() ?? fail drainboard.fault(.Invalid, "A field still says $HIDDEN. Type its real value first")
+    }
+    match edited {
+        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                let under: Option<std.json.Value> = if stored is .Some(s) { if s.get_view(keys[i]) is .Some(x) { .Some(x.to_owned()) } else { .None } } else { .None }
+                out.push(fill(values[i], under)?)
+            }
+            .Object { keys: keys.clone(), values: out }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let under: Option<std.json.Value> = if stored is .Some(s) { if s.at_view(i) is .Some(x) { .Some(x.to_owned()) } else { .None } } else { .None }
+                out.push(fill(items[i], under)?)
+            }
+            .List { items: out }
+        }
+        _ => edited.clone()
+    }
+}
+
+pub fn restore(edited: str, stored: str) -> str fails { drainboard.Fault } {
+    if !edited.contains(HIDDEN) { return edited.clone() }
+    let next = std.json.Value.parse(edited) catch { std.json.Bad { .. } => fail drainboard.fault(.Invalid, "data must be JSON") }
+    let old = (try std.json.Value.parse(stored)).ok()
+    fill(next, old)?.encode()
+}

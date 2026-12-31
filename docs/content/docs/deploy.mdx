@@ -1,0 +1,50 @@
+---
+title: Run it for your team
+description: One binary, one SQLite file, and a proxy for HTTPS.
+---
+
+## Docker
+
+```sh
+docker run -d --name drainboard \
+  -p 127.0.0.1:7777:7777 \
+  -v drainboard:/home/nonroot \
+  -e DRAINBOARD_SOURCES="shop=bullmq+redis://redis.internal:6379" \
+  ghcr.io/postonus/drainboard
+```
+
+The setup code is in `docker logs drainboard`. Accounts and history live in the `drainboard` volume.
+
+## Settings
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--source NAME=URL` | `DRAINBOARD_SOURCES`, separated by spaces | |
+| `--allow-actions` | `DRAINBOARD_ALLOW_ACTIONS=true` | Read-only |
+| `--host IP` | `DRAINBOARD_HOST` | `127.0.0.1` |
+| `--port PORT` | `DRAINBOARD_PORT` | `7777` |
+| `--db FILE` | `DRAINBOARD_DB` | `drainboard.db` |
+| `--redact WORD` | | |
+| `--demo` | | |
+
+Queue URLs hold passwords. Prefer the environment to flags, which other users on the machine can see in the process list.
+
+## HTTPS
+
+Drainboard serves plain HTTP and expects a proxy in front of it. With Caddy:
+
+```
+jobs.example.com {
+  reverse_proxy 127.0.0.1:7777
+}
+```
+
+The proxy should set `X-Forwarded-Proto`, as Caddy does. Drainboard then marks its sign-in cookie as secure.
+
+## Health and backups
+
+`GET /healthz` answers `ok` while the server is up. Accounts, tokens, error triage and history are in the database file. Your jobs stay in your queue, so losing the file loses no work.
+
+## Load on your queue
+
+Drainboard polls each source every two seconds, however many people have the board open. Lists of jobs are read when someone looks at them.

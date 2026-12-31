@@ -1,0 +1,105 @@
+namespace drainboard
+
+pub enum Origin { BullMq(drainboard.bullmq.Config), PgBoss(drainboard.pgboss.Config), Remote(drainboard.remote.Config), Demo }
+
+pub struct Source { pub name: str, pub origin: Origin }
+
+pub bundle Wire = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots }
+
+pub bundle Reach = { drainboard.Wire, tls.Tls, crypto.Crypto, std.tasks.Tasks, http.Client, drainboard.demo.Desk }
+
+pub fn Source.parse(text: str) -> Source fails { Fault } {
+    let eq = text.find("=") ?? fail fault(.Invalid, "Write a source as name=url, for example main=bullmq+redis://127.0.0.1:6379")
+    let name = cut(text, 0, eq)
+    let url = cut(text, eq + 1, text.len())
+    if name.is_empty() || !plain(name) {
+        fail fault(.Invalid, "A source name can use letters, numbers, - and _")
+    }
+    let origin: Origin = if url.starts_with("bullmq+") {
+        .BullMq(drainboard.bullmq.Config.from_url(cut(url, 7, url.len())))
+    } else if url.starts_with("pgboss+") {
+        .PgBoss(drainboard.pgboss.Config.from_url(cut(url, 7, url.len())))
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        .Remote(drainboard.remote.Config.from_url(url))
+    } else {
+        fail fault(.Invalid, "Source $name needs a URL that starts with bullmq+redis://, bullmq+rediss://, pgboss+postgres://, http:// or https://")
+    }
+    Source { name: name, origin: origin }
+}
+
+fn plain(name: str) -> bool {
+    for c in std.bytes.of_str(name) {
+        if !is_word(c) { return false }
+    }
+    true
+}
+
+pub fn Source.info(s: Source, names: Vec<str>) -> Info needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.info(c, names)?
+        .PgBoss(c) => drainboard.pgboss.info(c)?
+        .Remote(c) => drainboard.remote.info(c)?
+        .Demo => drainboard.demo.info()
+    }
+}
+
+pub fn Source.discover(s: Source) -> Vec<str> needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.discover(c)?
+        _ => []
+    }
+}
+
+pub fn Source.snapshot(s: Source, names: Vec<str>) -> Vec<QueueNow> needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.snapshot(c, names)?
+        .PgBoss(c) => drainboard.pgboss.snapshot(c)?
+        .Remote(c) => drainboard.remote.snapshot(c)?
+        .Demo => drainboard.demo.Desk.snapshot(std.time.wall_ns() / 1_000_000)
+    }
+}
+
+pub fn Source.jobs(s: Source, q: JobQuery) -> JobPage needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.jobs(c, q)?
+        .PgBoss(c) => drainboard.pgboss.jobs(c, q)?
+        .Remote(c) => drainboard.remote.jobs(c, q)?
+        .Demo => drainboard.demo.Desk.page(q)
+    }
+}
+
+pub fn Source.job(s: Source, queue: str, id: str) -> Job needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.job(c, queue, id)?
+        .PgBoss(c) => drainboard.pgboss.job(c, queue, id)?
+        .Remote(c) => drainboard.remote.job(c, queue, id)?
+        .Demo => drainboard.demo.Desk.job(queue, id)?
+    }
+}
+
+pub fn Source.schedules(s: Source, names: Vec<str>) -> Vec<Schedule> needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.schedules(c, names)?
+        .PgBoss(c) => drainboard.pgboss.schedules(c)?
+        .Remote(c) => drainboard.remote.schedules(c)?
+        .Demo => drainboard.demo.Desk.schedules()
+    }
+}
+
+pub fn Source.events(s: Source, names: Vec<str>, cursor: str, mut tracker: drainboard.bullmq.Tracker) -> Events needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.events(c, names, cursor, mut tracker)?
+        .PgBoss(c) => drainboard.pgboss.events(c, cursor)?
+        .Remote(c) => drainboard.remote.events(c, cursor)?
+        .Demo => drainboard.demo.Desk.events(cursor)
+    }
+}
+
+pub fn Source.act(s: Source, a: Action) -> ActionResult needs { Reach } fails { Fault } {
+    match s.origin {
+        .BullMq(c) => drainboard.bullmq.act(c, a)?
+        .PgBoss(c) => drainboard.pgboss.act(c, a)?
+        .Remote(c) => drainboard.remote.act(c, a)?
+        .Demo => drainboard.demo.Desk.act(a)?
+    }
+}

@@ -1,0 +1,32 @@
+---
+title: Fixing jobs
+description: Retry, edit, pause and clean up from the board.
+---
+
+Changes need two things: a server started with `--allow-actions`, and a person or token with the operator role. Every change goes in the audit log.
+
+| Action | What happens |
+| --- | --- |
+| Retry | The job runs again with its attempts reset |
+| Edit and retry | You change the payload, then it runs again |
+| Run now | A delayed job stops waiting |
+| Cancel | A job that has not finished will not run. pg-boss only |
+| Remove | The job is deleted for good |
+| Add job | A new job goes into the queue |
+| Pause and resume | Workers stop picking up new jobs. Running jobs finish |
+| Retry all failed | Every failed job in the queue runs again |
+| Clean | Every job in one state is deleted for good |
+
+A source only shows the actions it supports.
+
+## Hidden fields
+
+Payload fields that look secret are replaced with `[redacted]` before they leave the server. That covers names containing words such as `password`, `token`, `secret`, `apiKey`, `authorization`, `cookie` or `cardNumber`. Add your own with `--redact`:
+
+```sh
+drainboard --source shop=bullmq+redis://127.0.0.1:6379 --redact iban --redact dateOfBirth
+```
+
+When you edit a payload, leave `[redacted]` where it is and the stored value is kept.
+
+Only named fields are hidden. A secret inside an error message, a stack trace or a log line is shown as it is.

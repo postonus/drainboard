@@ -1,0 +1,147 @@
+namespace drainboard
+
+const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+struct Flags {
+    @cli.Command(positional: true, value_name: "CALL", help: "ask a running Drainboard instead of starting one: get PATH, or post|patch|delete PATH [JSON]") call: Vec<str>,
+    @cli.Command(last_wins: true, value_name: "URL", help: "the Drainboard to ask (default http://127.0.0.1:7777, or DRAINBOARD_URL); set DRAINBOARD_TOKEN to sign in") url: Option<str>,
+    @cli.Command(value_name: "NAME=URL", help: "a queue system to show; repeat for more (or DRAINBOARD_SOURCES, separated by spaces)") source: Vec<str>,
+    @cli.Command(help: "show simulated jobs, with no sign-in") demo: bool,
+    @cli.Command(help: "let operators retry, edit, pause and delete jobs") allow_actions: bool,
+    @cli.Command(last_wins: true, value_name: "IP", help: "address to listen on (default 127.0.0.1, or DRAINBOARD_HOST)") host: Option<str>,
+    @cli.Command(last_wins: true, value_name: "PORT", help: "port to listen on (default 7777, or DRAINBOARD_PORT)") port: Option<u16>,
+    @cli.Command(last_wins: true, value_name: "FILE", help: "history database (default drainboard.db, or DRAINBOARD_DB)") db: Option<str>,
+    @cli.Command(value_name: "WORD", help: "also hide payload fields whose name contains this word; repeat for more") redact: Vec<str>,
+}
+
+layer Front(assets: Vec<drainboard.ui.Asset>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        drainboard.api.routes(mut b)?
+        b.add_with_plan(.Get, "/healthz", 100, .Discard)?
+        b.add_with_plan(.Get, "/", 101, .Discard)?
+        b.add_with_plan(.Get, "/*path", 102, .Discard)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 100 { return .Reply(http.Response.text(200, "ok")) }
+        if meta.route_id is 101 | 102 { return .Reply(drainboard.ui.serve(assets, req)) }
+        .Reply(http.Response.status(meta.match_status))
+    }
+}
+
+fn setting(flag: Option<str>, name: str, otherwise: str) -> str needs { std.sys.Env } {
+    if flag is .Some(v) { return v.clone() }
+    std.sys.Env.var_non_empty(name) ?? otherwise.clone()
+}
+
+fn chosen(flags: Flags) -> Vec<Source> needs { std.sys.Env } fails { Fault } {
+    let texts = flags.source.clone()
+    if std.sys.Env.var_non_empty("DRAINBOARD_SOURCES") is .Some(line) {
+        for one in line.split(" ") { if !one.is_empty() { texts.push(one.clone()) } }
+    }
+    let out: Vec<Source> = []
+    for text in texts {
+        let s = Source.parse(text)?
+        for other in out { if other.name == s.name { fail fault(.Invalid, "Two sources are named ${s.name}") } }
+        out.push(s)
+    }
+    if flags.demo {
+        if !out.is_empty() { fail fault(.Invalid, "--demo cannot be combined with real sources, because the demo has no sign-in") }
+        out.push(Source { name: "demo", origin: .Demo })
+    }
+    if out.is_empty() { fail fault(.Invalid, "Add a source, for example --source main=bullmq+redis://127.0.0.1:6379, or try --demo") }
+    out
+}
+
+fn new_code() -> str needs { std.sys.Random } fails { Fault } {
+    let raw = std.sys.Random.bytes(6) catch { e => fail fault(.Internal, "No random numbers are available: $e") }
+    std.enc.hex_str(raw)
+}
+
+fn listen(settings: drainboard.api.Settings, host: str, port: u16) needs { Reach, Live, drainboard.agent.Desk, sql.Db, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, std.Malformed } {
+    let assets = drainboard.ui.assets()?
+    let address = std.sys.Ipv4Addr.parse(host)?
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: std.num.min(8, http.WorkerPool.max_workers()), offload: http.OffloadOptions { max_in_flight: 256 } })?
+    defer pool.release()
+    let stop = std.sync.Atomic.new<bool>(false)
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try watcher.close() }
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: address.bits(), port: port })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("Drainboard $VERSION is on http://$host:${server.port()}")
+    let code = Live.code()
+    if !code.is_empty() && !settings.demo { std.sys.Stdio.eprintln("Create the first admin with this code: $code") }
+    if !settings.allow_actions { std.sys.Stdio.eprintln("Read-only. Add --allow-actions to let operators change jobs") }
+    provide { drainboard.api.Worker(settings), http.SseHub.None } {
+        scope {
+            let workers = fork { pool.run() }
+            defer workers.join_ok()
+            defer pool.close()
+            let collectors = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for at in 0..settings.sources.len() { collectors.push_linear(fork { collect(settings.sources, at, stop) }) }
+            defer Vec.drain_with(move collectors) { move t => t.join_ok() }
+            let sweeper = fork { sweep(stop) }
+            defer sweeper.join_ok()
+            defer stop.store(true, .Release)
+            provide { http.WorkerLane.FromPool(pool), Front(assets), http.Ticker.None, http.PipeLane.None } { server.run_on_signals(watcher)? }
+        }
+    }
+}
+
+fn serve(flags: Flags) needs { std.sys.Host, std.sys.Env, std.sys.Signals, std.sys.Stdio, crypto.Crypto, tls.Tls, std.tasks.Tasks } fails { Fault } {
+    let sources = chosen(flags)?
+    let host = setting(flags.host, "DRAINBOARD_HOST", "127.0.0.1")
+    let port = flags.port ?? (std.num.parse_i64(std.sys.Env.var_non_empty("DRAINBOARD_PORT") ?? "7777") ?? 7777).to_u16()
+    let database = setting(flags.db, "DRAINBOARD_DB", if flags.demo { "drainboard-demo.db" } else { "drainboard.db" })
+    let settings = drainboard.api.Settings {
+        sources: move sources,
+        allow_actions: flags.allow_actions || flags.demo || (std.sys.Env.var_non_empty("DRAINBOARD_ALLOW_ACTIONS") ?? "") == "true",
+        demo: flags.demo,
+        redact: [std.text.ascii_lower_str(w) for w in flags.redact],
+        version: VERSION,
+        database: database.clone(),
+    }
+    try {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), sql.sqlite.Open(database, sql.sqlite.OpenOptions {}) } {
+            let _ = sql.migrate(drainboard.store.migrations())?
+            let code = if flags.demo || !drainboard.store.accounts()?.is_empty() { "" } else { new_code()? }
+            provide { drainboard.demo.DeskOf(drainboard.demo.Board.new(now_ms())), LiveOf([s.name.clone() for s in settings.sources], code), drainboard.agent.DeskOf(drainboard.agent.server(settings)?) } { listen(settings, host, port)? }
+        }
+    } catch {
+        Fault { code, message } => fail fault(code, message)
+        std.sys.IoError { kind, .. } => fail fault(.Internal, "Could not listen on $host:$port: $kind")
+        std.Malformed { .. } => fail fault(.Invalid, "$host is not an IPv4 address")
+        http.WorkerLimitExceeded { .. } => fail fault(.Internal, "This machine has too few threads for Drainboard")
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => fail fault(.Internal, "Two routes conflict")
+        e => fail fault(.Internal, "Could not open the history database $database: $e")
+    }
+}
+
+fn ask(flags: Flags) -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Stdio, tls.Tls } fails { Fault } {
+    let method: http.Method = match flags.call[0] {
+        "get" => .Get
+        "post" => .Post
+        "patch" => .Patch
+        "delete" => .Delete
+        _ => fail fault(.Invalid, "Unknown command ${flags.call[0]}. Use get, post, patch or delete, or run drainboard --help")
+    }
+    if flags.call.len() < 2 || !flags.call[1].starts_with("/") { fail fault(.Invalid, "Give an API path, for example: drainboard get /errors") }
+    let request = http.ClientRequest.new(method, "${setting(flags.url, "DRAINBOARD_URL", "http://127.0.0.1:7777")}/api/v1${flags.call[1]}")
+    if flags.call.len() > 2 { request = request.with_json_body(flags.call[2]) }
+    if std.sys.Env.var_non_empty("DRAINBOARD_TOKEN") is .Some(token) {
+        request = request.with_bearer(token) catch { _ => fail fault(.Invalid, "DRAINBOARD_TOKEN has characters a token cannot have") }
+    }
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let reply = http.Client.execute(request) catch { e => fail fault(.Unreachable, "Drainboard did not answer: $e") }
+        std.sys.Stdio.write_out("${reply.text() ?? ""}\n") catch { std.sys.IoError { .. } => return 1 }
+        if reply.is_ok() { 0 } else { 1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.sys.Signals, std.sys.Stdio, std.sys.Process } {
+    provide { std.tasks.PoolTasks, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        cli.run_as<Flags>("drainboard", VERSION) { flags =>
+            try { if flags.call.is_empty() { serve(flags)?; 0u8 } else { ask(flags)? } } catch { Fault { message, .. } => { std.sys.Stdio.eprintln(message); 1u8 } }
+        }
+    }
+}

@@ -1,0 +1,35 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+@import 'fumadocs-openapi/css/preset.css';
+@import '@fontsource-variable/hanken-grotesk';
+@import '@fontsource-variable/jetbrains-mono';
+
+@theme {
+  --font-sans: 'Hanken Grotesk Variable', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', monospace;
+  --color-fd-background: #f1f4f4;
+  --color-fd-foreground: #15232b;
+  --color-fd-card: #fbfcfc;
+  --color-fd-popover: #ffffff;
+  --color-fd-primary: #1b4166;
+  --color-fd-primary-foreground: #ffffff;
+}
+
+.dark {
+  --color-fd-background: #0f1417;
+  --color-fd-foreground: #e6ecee;
+  --color-fd-card: #151b1e;
+  --color-fd-popover: #1a2125;
+  --color-fd-primary: #8fc1ee;
+  --color-fd-primary-foreground: #0d1b28;
+}
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}

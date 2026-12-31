@@ -1,0 +1,361 @@
+namespace drainboard.pgboss
+
+const EVENT_BATCH: u64 = 5000
+
+pub struct Config { pub url: str, pub schema: str }
+
+pub fn Config.from_url(url: str) -> Config {
+    let schema = "pgboss"
+    let kept = ""
+    let split = url.find("?") ?? url.len()
+    let base = drainboard.cut(url, 0, split)
+    if split < url.len() {
+        for part in drainboard.cut(url, split + 1, url.len()).split("&") {
+            if part.starts_with("schema=") { schema = drainboard.cut(part, 7, part.len()) } else {
+                kept.push(if kept.is_empty() { "?" } else { "&" })
+                kept.push(part)
+            }
+        }
+    }
+    Config { url: "$base$kept", schema: schema }
+}
+
+fn broken(e: sql.Error) -> drainboard.Fault { drainboard.fault(.Unreachable, "Postgres: $e") }
+
+fn pool(config: Config) -> sql.pg.PoolConfig fails { drainboard.Fault } {
+    let parsed = pg.Config.from_url(config.url) catch { e => fail drainboard.fault(.Unreachable, "Postgres: $e") }
+    parsed.connect_timeout_ms = 4000
+    parsed.application_name = "drainboard"
+    parsed.options = "-c statement_timeout=8000"
+    sql.pg.PoolConfig.from_pg(parsed)
+}
+
+@derive(sql.Row)
+struct JobRow {
+    id: str,
+    queue: str,
+    state: str,
+    priority: i64,
+    data: Option<str>,
+    output: Option<str>,
+    retries: i64,
+    retry_limit: i64,
+    created: i64,
+    run_at: i64,
+    started: Option<i64>,
+    finished: Option<i64>,
+}
+
+fn columns() -> sql.Query {
+    sql"""
+        j.id::text AS id, j.name AS queue,
+        CASE WHEN j.state = 'retry' THEN 'retrying'
+             WHEN j.state <> 'created' THEN j.state::text
+             WHEN coalesce((to_jsonb(j)->>'blocked')::boolean, false) THEN 'blocked'
+             WHEN j.start_after > now() THEN 'delayed'
+             ELSE 'waiting' END AS state,
+        j.priority::bigint AS priority, j.data::text AS data, j.output::text AS output,
+        j.retry_count::bigint AS retries, j.retry_limit::bigint AS retry_limit,
+        (extract(epoch from j.created_on) * 1000)::bigint AS created,
+        (extract(epoch from j.start_after) * 1000)::bigint AS run_at,
+        (extract(epoch from j.started_on) * 1000)::bigint AS started,
+        (extract(epoch from j.completed_on) * 1000)::bigint AS finished
+        """
+}
+
+fn in_state(state: drainboard.State) -> sql.Query {
+    match state {
+        .Waiting => sql"j.state = 'created' AND j.start_after <= now() AND NOT coalesce((to_jsonb(j)->>'blocked')::boolean, false)"
+        .Delayed => sql"j.state = 'created' AND j.start_after > now() AND NOT coalesce((to_jsonb(j)->>'blocked')::boolean, false)"
+        .Blocked => sql"j.state = 'created' AND coalesce((to_jsonb(j)->>'blocked')::boolean, false)"
+        .Retrying => sql"j.state = 'retry'"
+        .Active => sql"j.state = 'active'"
+        .Completed => sql"j.state = 'completed'"
+        .Failed => sql"j.state = 'failed'"
+        .Cancelled => sql"j.state = 'cancelled'"
+    }
+}
+
+fn newest_first(state: drainboard.State) -> sql.Query {
+    match state {
+        .Completed | .Failed | .Cancelled => sql"j.completed_on DESC NULLS LAST, j.id"
+        .Waiting => sql"j.priority DESC, j.created_on, j.id"
+        _ => sql"j.start_after, j.id"
+    }
+}
+
+fn text_field(raw: str, key: str) -> str {
+    let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    let .Some(v) = root.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+pub fn state_from(name: str) -> drainboard.State {
+    std.json.decode<drainboard.State>("\"$name\"") catch { std.json.Bad { .. } => .Waiting }
+}
+
+fn job_from(row: JobRow) -> drainboard.Job {
+    let state = state_from(row.state)
+    let output = row.output ?? ""
+    let failed = state is .Failed | .Retrying
+    let ran = row.started is .Some(_)
+    drainboard.Job {
+        queue: row.queue.clone(),
+        id: row.id.clone(),
+        name: row.queue.clone(),
+        state: state,
+        priority: row.priority,
+        attempts: row.retries + (if ran { 1 } else { 0 }),
+        max_attempts: row.retry_limit + 1,
+        created_at: .Some(row.created),
+        run_at: if state is .Delayed | .Retrying { .Some(row.run_at) } else { .None },
+        started_at: row.started,
+        finished_at: row.finished,
+        error: if failed { text_field(output, "message") } else { "" },
+        data: drainboard.json_or_text(row.data ?? ""),
+        result: if failed { "null" } else { drainboard.json_or_text(output) },
+        failures: if failed && !output.is_empty() {
+            [drainboard.Failure { at: row.finished, attempt: row.retries + 1, message: text_field(output, "message"), stack: text_field(output, "stack") }]
+        } else { [] },
+    }
+}
+
+fn within(config: Config, name: str) -> sql.Query { sql"${sql.ident(config.schema)}.${sql.ident(name)}" }
+
+@derive(sql.Row)
+struct NameRow { name: str }
+
+pub fn discover(config: Config) -> Vec<str> needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let rows = try {
+        provide { sql.pg.Open(target) } { sql"SELECT name FROM ${within(config, "queue")} WHERE NOT starts_with(name, '__pgboss__') ORDER BY name".query_as<NameRow>()? }
+    } catch { e => fail broken(e) }
+    [r.name.clone() for r in rows]
+}
+
+pub fn info(config: Config) -> drainboard.Info needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let version = try {
+        provide { sql.pg.Open(target) } { sql"SELECT max(version)::bigint FROM ${within(config, "version")}".scalar<i64>()? }
+    } catch { e => fail broken(e) }
+    drainboard.Info {
+        kind: "pgboss",
+        version: "schema $version",
+        states: [.Waiting, .Active, .Delayed, .Retrying, .Blocked, .Completed, .Failed, .Cancelled],
+        actions: [.Retry, .Promote, .Cancel, .Remove, .Edit, .Enqueue, .Pause, .Resume, .RetryAll, .Clean, .RemoveSchedule],
+        schedules: true,
+        note: "",
+    }
+}
+
+@derive(sql.Row)
+struct CountRow { queue: str, paused: bool, state: Option<str>, total: i64, oldest: Option<i64> }
+
+pub fn snapshot(config: Config) -> Vec<drainboard.QueueNow> needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let rows = try {
+        provide { sql.pg.Open(target) } {
+            sql"""
+            SELECT q.name AS queue, (to_jsonb(q)->>'paused_on') IS NOT NULL AS paused, c.state, coalesce(c.total, 0)::bigint AS total, c.oldest
+            FROM ${within(config, "queue")} q
+            LEFT JOIN (
+                SELECT name, state, count(*) AS total, (extract(epoch from min(created_on)) * 1000)::bigint AS oldest
+                FROM (
+                    SELECT j.name, j.created_on,
+                        CASE WHEN j.state = 'retry' THEN 'retrying'
+                             WHEN j.state <> 'created' THEN j.state::text
+                             WHEN coalesce((CASE WHEN j.state = 'created' THEN to_jsonb(j)->>'blocked' END)::boolean, false) THEN 'blocked'
+                             WHEN j.start_after > now() THEN 'delayed'
+                             ELSE 'waiting' END AS state
+                    FROM ${within(config, "job")} j
+                ) s GROUP BY name, state
+            ) c ON c.name = q.name
+            WHERE NOT starts_with(q.name, '__pgboss__') ORDER BY q.name
+            """.query_as<CountRow>()?
+        }
+    } catch { e => fail broken(e) }
+    let out: Vec<drainboard.QueueNow> = []
+    for row in rows {
+        if out.is_empty() || out[out.len() - 1].name != row.queue {
+            out.push(drainboard.QueueNow { name: row.queue.clone(), paused: row.paused, counts: drainboard.Counts {}, oldest_waiting: .None })
+        }
+        let .Some(state) = row.state else { continue }
+        let at = out.len() - 1
+        match state_from(state) {
+            .Waiting => {
+                out[at].counts.waiting = row.total
+                out[at].oldest_waiting = row.oldest
+            }
+            .Active => out[at].counts.active = row.total
+            .Delayed => out[at].counts.delayed = row.total
+            .Retrying => out[at].counts.retrying = row.total
+            .Blocked => out[at].counts.blocked = row.total
+            .Completed => out[at].counts.completed = row.total
+            .Failed => out[at].counts.failed = row.total
+            .Cancelled => out[at].counts.cancelled = row.total
+        }
+    }
+    out
+}
+
+pub fn jobs(config: Config, q: drainboard.JobQuery) -> drainboard.JobPage needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let needle = std.text.ascii_lower_str(q.search)
+    let matching = if q.search.is_empty() {
+        sql"true"
+    } else {
+        sql"(position($needle in lower(coalesce(j.data::text, ''))) > 0 OR position($needle in lower(coalesce(j.output::text, ''))) > 0 OR position($needle in j.id::text) > 0)"
+    }
+    let table = within(config, "job")
+    let filter = sql"j.name = ${q.queue} AND ${in_state(q.state)} AND $matching"
+    let found = try {
+        provide { sql.pg.Open(target) } {
+            let total = sql"SELECT count(*)::bigint FROM $table j WHERE $filter".scalar<i64>()?
+            let rows = sql"SELECT ${columns()} FROM $table j WHERE $filter ORDER BY ${newest_first(q.state)} LIMIT ${q.limit} OFFSET ${q.offset}".query_as<JobRow>()?
+            (total, rows)
+        }
+    } catch { e => fail broken(e) }
+    drainboard.JobPage { jobs: [job_from(r) for r in found.1], total: found.0, scanned: 0, more: q.offset + q.limit < found.0 }
+}
+
+pub fn job(config: Config, queue: str, id: str) -> drainboard.Job needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let row = try {
+        provide { sql.pg.Open(target) } {
+            sql"SELECT ${columns()} FROM ${within(config, "job")} j WHERE j.name = $queue AND j.id::text = $id".query_opt<JobRow>()?
+        }
+    } catch { e => fail broken(e) }
+    let .Some(found) = row else { fail drainboard.fault(.NotFound, "Job $id is not in $queue. It may have been removed after it finished.") }
+    job_from(found)
+}
+
+@derive(sql.Row)
+struct ScheduleRow { queue: str, key: str, cron: str, zone: Option<str>, data: Option<str>, last: Option<i64> }
+
+pub fn schedules(config: Config) -> Vec<drainboard.Schedule> needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let rows = try {
+        provide { sql.pg.Open(target) } {
+            sql"""
+            SELECT s.name AS queue, coalesce(to_jsonb(s)->>'key', '') AS key, s.cron, s.timezone AS zone, s.data::text AS data,
+                (extract(epoch from (to_jsonb(s)->>'sent_on')::timestamptz) * 1000)::bigint AS last
+            FROM ${within(config, "schedule")} s ORDER BY s.name
+            """.query_as<ScheduleRow>()?
+        }
+    } catch { e => fail broken(e) }
+    [drainboard.Schedule {
+        queue: r.queue.clone(),
+        id: r.key.clone(),
+        name: if r.key.is_empty() { r.queue.clone() } else { r.key.clone() },
+        pattern: r.cron.clone(),
+        zone: if r.zone is .Some(z) { z.clone() } else { "UTC" },
+        last_run: r.last,
+        data: drainboard.json_or_text(r.data ?? ""),
+    } for r in rows]
+}
+
+@derive(sql.Row)
+struct EventRow { queue: str, id: str, state: str, at: i64, run_ms: Option<i64>, wait_ms: Option<i64>, output: Option<str> }
+
+pub fn events(config: Config, cursor: str) -> drainboard.Events needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    let from = if cursor.is_empty() { std.time.wall_ns() / 1000 - 86_400_000_000 } else { std.num.parse_i64(cursor) ?? 0 }
+    let rows = try {
+        provide { sql.pg.Open(target) } {
+            sql"""
+            SELECT j.name AS queue, j.id::text AS id, j.state::text AS state,
+                (extract(epoch from j.completed_on) * 1000000)::bigint AS at,
+                (extract(epoch from (j.completed_on - j.started_on)) * 1000)::bigint AS run_ms,
+                (extract(epoch from (j.started_on - greatest(j.created_on, j.start_after))) * 1000)::bigint AS wait_ms,
+                CASE WHEN j.state = 'failed' THEN j.output::text END AS output
+            FROM ${within(config, "job")} j
+            WHERE j.completed_on > to_timestamp($from::double precision / 1000000)
+                AND j.completed_on < now() - interval '3 seconds'
+                AND j.state IN ('completed', 'failed') AND NOT starts_with(j.name, '__pgboss__')
+            ORDER BY j.completed_on LIMIT ${EVENT_BATCH.to_i64()}
+            """.query_as<EventRow>()?
+        }
+    } catch { e => fail broken(e) }
+    let last = from
+    let out: Vec<drainboard.Event> = []
+    for r in rows {
+        last = std.num.max(last, r.at)
+        let output = r.output ?? ""
+        out.push(drainboard.Event {
+            queue: r.queue.clone(),
+            kind: if r.state == "failed" { .Failed } else { .Completed },
+            at: r.at / 1000,
+            job_id: r.id.clone(),
+            name: r.queue.clone(),
+            run_ms: r.run_ms,
+            wait_ms: r.wait_ms,
+            message: text_field(output, "message"),
+            stack: text_field(output, "stack"),
+        })
+    }
+    drainboard.Events { events: out, cursor: "$last" }
+}
+
+fn change(config: Config, a: drainboard.Action, one: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {
+    let job = within(config, "job")
+    match a.kind {
+        .Retry | .RetryAll => sql"UPDATE $job SET state = 'retry', retry_limit = retry_limit + 1, completed_on = NULL, start_after = greatest(start_after, now()), keep_until = now() + (keep_until - start_after) WHERE name = ${a.queue} AND state = 'failed' AND $one".exec()?
+        .Promote => sql"UPDATE $job SET start_after = now(), keep_until = now() + (keep_until - start_after) WHERE name = ${a.queue} AND state IN ('created', 'retry') AND start_after > now() AND $one".exec()?
+        .Cancel => sql"UPDATE $job SET state = 'cancelled', completed_on = now() WHERE name = ${a.queue} AND state < 'completed' AND $one".exec()?
+        .Edit => sql"UPDATE $job SET data = ${a.data}::text::jsonb WHERE name = ${a.queue} AND state <> 'active' AND $one".exec()?
+        .RemoveSchedule => sql"DELETE FROM ${within(config, "schedule")} s WHERE s.name = ${a.queue} AND $one".exec()?
+        .Pause => sql"UPDATE ${within(config, "queue")} SET paused_on = coalesce(paused_on, now()) WHERE name = ${a.queue}".exec()?
+        .Resume => sql"UPDATE ${within(config, "queue")} SET paused_on = NULL WHERE name = ${a.queue}".exec()?
+        .Clean => sql"DELETE FROM $job j WHERE j.name = ${a.queue} AND j.state <> 'active' AND ${in_state(a.state ?? .Completed)}".exec()?
+        _ => sql"DELETE FROM $job WHERE name = ${a.queue} AND state <> 'active' AND $one".exec()?
+    }
+}
+
+fn enqueue(config: Config, a: drainboard.Action) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let data = if a.data.is_empty() { "{}" } else { a.data.clone() }
+    let limit = if a.attempts > 0 { sql"${a.attempts - 1}::int" } else { sql"q.retry_limit" }
+    sql"""
+    INSERT INTO ${within(config, "job")} (name, data, priority, start_after, keep_until, retry_limit, retry_delay, retry_backoff, retry_delay_max, expire_seconds, deletion_seconds, policy, dead_letter, heartbeat_seconds)
+    SELECT q.name, $data::text::jsonb, ${a.priority}::int, t.at, t.at + q.retention_seconds * interval '1 second', $limit, q.retry_delay, q.retry_backoff, q.retry_delay_max, q.expire_seconds, q.deletion_seconds, q.policy, q.dead_letter, q.heartbeat_seconds
+    FROM ${within(config, "queue")} q, (SELECT now() + ${a.delay_ms}::bigint * interval '1 millisecond' AS at) t
+    WHERE q.name = ${a.queue}
+    ON CONFLICT DO NOTHING RETURNING id::text
+    """.scalar_opt<str>()?
+}
+
+fn missed(kind: drainboard.ActionType) -> str {
+    match kind {
+        .Retry => "Only failed jobs can be retried"
+        .Promote => "This job is no longer delayed"
+        .Cancel => "This job has already finished"
+        .RemoveSchedule => "This schedule no longer exists"
+        _ => "This job is running or no longer exists"
+    }
+}
+
+pub fn act(config: Config, a: drainboard.Action) -> drainboard.ActionResult needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let target = pool(config)?
+    try {
+        provide { sql.pg.Open(target) } {
+            let out = drainboard.ActionResult {}
+            match a.kind {
+                .Enqueue => {
+                    if enqueue(config, a)? is .Some(id) {
+                        out.ids.push(id)
+                        out.affected = 1
+                    }
+                }
+                .RetryAll | .Clean | .Pause | .Resume => out.affected = change(config, a, sql"true")?
+                _ => {
+                    for id in a.ids {
+                        let one = if a.kind is .RemoveSchedule { sql"coalesce(to_jsonb(s)->>'key', '') = $id" } else { sql"id::text = $id" }
+                        let n = change(config, a, one)?
+                        out.affected += n
+                        if n == 0 { out.errors.push(drainboard.ActionError { id: id.clone(), message: missed(a.kind) }) }
+                    }
+                }
+            }
+            out
+        }
+    } catch { e => fail broken(e) }
+}

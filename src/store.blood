@@ -1,0 +1,484 @@
+namespace drainboard.store
+
+const MINUTE: i64 = 60_000
+const HOUR: i64 = 3_600_000
+const BUCKETS: u64 = 80
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration {
+            version: 1,
+            name: "first",
+            up: """
+            CREATE TABLE metric(
+                source TEXT NOT NULL, queue TEXT NOT NULL, step INTEGER NOT NULL, at INTEGER NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, retried INTEGER NOT NULL DEFAULT 0,
+                waiting INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0, delayed INTEGER NOT NULL DEFAULT 0,
+                run TEXT NOT NULL DEFAULT '[]', wait TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY(step, source, queue, at)
+            );
+            CREATE INDEX metric_age ON metric(step, at);
+            CREATE TABLE cursor(source TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE error_group(
+                id INTEGER PRIMARY KEY, source TEXT NOT NULL, queue TEXT NOT NULL, job TEXT NOT NULL, print TEXT NOT NULL,
+                message TEXT NOT NULL, stack TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', total INTEGER NOT NULL DEFAULT 0,
+                first_at INTEGER NOT NULL, last_at INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX error_group_print ON error_group(source, print);
+            CREATE INDEX error_group_recent ON error_group(status, last_at);
+            CREATE TABLE error_hour(group_id INTEGER NOT NULL, at INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY(group_id, at));
+            CREATE TABLE error_job(group_id INTEGER NOT NULL, job TEXT NOT NULL, at INTEGER NOT NULL, message TEXT NOT NULL, PRIMARY KEY(group_id, job));
+            CREATE INDEX error_job_recent ON error_job(group_id, at);
+            CREATE TABLE account(id INTEGER PRIMARY KEY, name TEXT NOT NULL, folded TEXT NOT NULL UNIQUE, password TEXT NOT NULL, role TEXT NOT NULL, created_at INTEGER NOT NULL);
+            CREATE TABLE session(hash TEXT PRIMARY KEY, account_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+            CREATE TABLE token(id INTEGER PRIMARY KEY, name TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, role TEXT NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER);
+            CREATE TABLE audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL);
+            """,
+        },
+    ]
+}
+
+fn edges() -> Vec<i64> {
+    let out: Vec<i64> = [1]
+    while out.len() < BUCKETS {
+        let last = out[out.len() - 1]
+        out.push(std.num.max(last + 1, last * 5 / 4))
+    }
+    out
+}
+
+fn add_sample(mut h: Vec<i64>, edges: Vec<i64>, ms: i64, count: i64) {
+    let at: u64 = 0
+    while at + 1 < edges.len() && edges[at] < ms { at += 1 }
+    while h.len() <= at { h.push(0) }
+    h[at] += count
+}
+
+fn merge(mut into: Vec<i64>, from: Vec<i64>) {
+    while into.len() < from.len() { into.push(0) }
+    for i in 0..from.len() { into[i] += from[i] }
+}
+
+fn quantile(h: Vec<i64>, edges: Vec<i64>, percent: i64) -> Option<i64> {
+    let total: i64 = 0
+    for n in h { total += n }
+    if total == 0 { return .None }
+    let need = (total * percent + 99) / 100
+    let seen: i64 = 0
+    for i in 0..h.len() {
+        seen += h[i]
+        if seen >= need { return .Some(edges[std.num.min(i, edges.len() - 1)]) }
+    }
+    .None
+}
+
+fn histogram(text: str) -> Vec<i64> { std.json.decode<Vec<i64>>(text) catch { std.json.Bad { .. } => [] } }
+
+struct Tally { queue: str, at: i64, completed: i64, failed: i64, retried: i64, run: Vec<i64>, wait: Vec<i64> }
+
+fn tallies(events: Vec<drainboard.Event>, step: i64, edges: Vec<i64>) -> Vec<Tally> {
+    let out: Vec<Tally> = []
+    let index: Map<str, u64> = Map.new()
+    for e in events {
+        let at = e.at - e.at % step
+        let key = "$at ${e.queue}"
+        let spot = index.lookup(key) ?? out.len()
+        if spot == out.len() {
+            index.insert(key, spot)
+            out.push(Tally { queue: e.queue.clone(), at: at, completed: 0, failed: 0, retried: 0, run: [], wait: [] })
+        }
+        match e.kind {
+            .Completed => out[spot].completed += e.count
+            .Failed => out[spot].failed += e.count
+            .Retried => out[spot].retried += e.count
+        }
+        if e.run_ms is .Some(ms) { add_sample(mut out[spot].run, edges, ms, e.count) }
+        if e.wait_ms is .Some(ms) { add_sample(mut out[spot].wait, edges, ms, e.count) }
+    }
+    out
+}
+
+@derive(sql.Row)
+struct Spread { run: str, wait: str }
+
+fn save(source: str, step: i64, t: Tally) needs { sql.Db } fails { sql.Error } {
+    let run = t.run.clone()
+    let wait = t.wait.clone()
+    if sql"SELECT run, wait FROM metric WHERE step = $step AND source = $source AND queue = ${t.queue} AND at = ${t.at}".query_opt<Spread>()? is .Some(old) {
+        merge(mut run, histogram(old.run))
+        merge(mut wait, histogram(old.wait))
+    }
+    let _ = sql"""
+    INSERT INTO metric(source, queue, step, at, completed, failed, retried, run, wait)
+    VALUES($source, ${t.queue}, $step, ${t.at}, ${t.completed}, ${t.failed}, ${t.retried}, ${std.json.encode(run)}, ${std.json.encode(wait)})
+    ON CONFLICT(step, source, queue, at) DO UPDATE SET completed = completed + excluded.completed, failed = failed + excluded.failed,
+        retried = retried + excluded.retried, run = excluded.run, wait = excluded.wait
+    """.exec()?
+}
+
+fn close_word(mut out: Vec<u8>, mut word: Vec<u8>, mut varies: bool) {
+    if varies { out.push('#') } else { out.append_cloned(word) }
+    word = []
+    varies = false
+}
+
+fn general(text: str) -> str {
+    let out: Vec<u8> = []
+    let word: Vec<u8> = []
+    let varies = false
+    let quoted = false
+    for c in std.bytes.of_str(text) {
+        if c == '"' || c == '`' {
+            quoted = !quoted
+            if quoted { out.push('"') }
+            continue
+        }
+        if quoted { continue }
+        if drainboard.is_word(c) || c == '@' {
+            word.push(c)
+            if drainboard.is_digit(c) || c == '@' { varies = true }
+            continue
+        }
+        close_word(mut out, mut word, mut varies)
+        out.push(c)
+    }
+    close_word(mut out, mut word, mut varies)
+    std.enc.hex_32(std.crypto.sha256(out))
+}
+
+fn top_frame(stack: str) -> str {
+    for line in stack.split("\n") {
+        let text = line.trim()
+        if text.starts_with("at ") { return general(text) }
+    }
+    ""
+}
+
+fn note_failure(source: str, e: drainboard.Event) needs { sql.Db } fails { sql.Error } {
+    let message = drainboard.first_line(e.message)
+    let print = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${e.queue}\n${e.name}\n${general(message)}\n${top_frame(e.stack)}")))
+    let id = sql"""
+    INSERT INTO error_group(source, queue, job, print, message, stack, total, first_at, last_at)
+    VALUES($source, ${e.queue}, ${e.name}, $print, $message, ${e.stack}, ${e.count}, ${e.at}, ${e.at})
+    ON CONFLICT(source, print) DO UPDATE SET total = total + excluded.total, first_at = min(first_at, excluded.first_at),
+        status = CASE WHEN status = 'resolved' AND excluded.last_at > last_at THEN 'open' ELSE status END,
+        last_at = max(last_at, excluded.last_at)
+    RETURNING id
+    """.scalar<i64>()?
+    let hour = e.at - e.at % HOUR
+    let _ = sql"INSERT INTO error_hour(group_id, at, total) VALUES($id, $hour, ${e.count}) ON CONFLICT(group_id, at) DO UPDATE SET total = total + excluded.total".exec()?
+    if e.job_id.is_empty() { return }
+    let _ = sql"INSERT INTO error_job(group_id, job, at, message) VALUES($id, ${e.job_id}, ${e.at}, $message) ON CONFLICT(group_id, job) DO UPDATE SET at = excluded.at, message = excluded.message".exec()?
+    let _ = sql"DELETE FROM error_job WHERE group_id = $id AND job NOT IN (SELECT job FROM error_job WHERE group_id = $id ORDER BY at DESC LIMIT 200)".exec()?
+}
+
+pub fn cursor(source: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM cursor WHERE source = $source".scalar_opt<str>()? ?? ""
+}
+
+fn record_all(source: str, batch: drainboard.Events, queues: Vec<drainboard.QueueNow>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let steps = edges()
+    for step in [MINUTE, HOUR] {
+        for t in tallies(batch.events, step, steps) { save(source, step, t)? }
+        let at = now - now % step
+        for q in queues {
+            let _ = sql"""
+            INSERT INTO metric(source, queue, step, at, waiting, active, delayed)
+            VALUES($source, ${q.name}, $step, $at, ${q.counts.waiting}, ${q.counts.active}, ${q.counts.delayed})
+            ON CONFLICT(step, source, queue, at) DO UPDATE SET waiting = excluded.waiting, active = excluded.active, delayed = excluded.delayed
+            """.exec()?
+        }
+    }
+    for e in batch.events { if e.kind is .Failed { note_failure(source, e)? } }
+    let _ = sql"INSERT INTO cursor(source, value) VALUES($source, ${batch.cursor}) ON CONFLICT(source) DO UPDATE SET value = excluded.value".exec()?
+}
+
+pub fn record(source: str, batch: drainboard.Events, queues: Vec<drainboard.QueueNow>, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        provide { sql.InTx(tx.id()) } { record_all(source, batch, queues, now)? }
+    })?
+}
+
+pub fn prune(now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM metric WHERE step = $MINUTE AND at < ${now - 48 * HOUR}".exec()?
+    let _ = sql"DELETE FROM metric WHERE step = $HOUR AND at < ${now - 30 * 24 * HOUR}".exec()?
+    let _ = sql"DELETE FROM error_hour WHERE at < ${now - 30 * 24 * HOUR}".exec()?
+    let _ = sql"DELETE FROM error_group WHERE last_at < ${now - 30 * 24 * HOUR} AND status <> 'ignored'".exec()?
+    let _ = sql"DELETE FROM error_job WHERE group_id NOT IN (SELECT id FROM error_group)".exec()?
+    let _ = sql"DELETE FROM session WHERE expires_at < $now".exec()?
+    let _ = sql"DELETE FROM audit WHERE at < ${now - 365 * 24 * HOUR}".exec()?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Recent {
+    pub completed: i64 = 0,
+    pub failed: i64 = 0,
+    @std.Json(rename: "runP95") pub run_p95: Option<i64> = .None,
+    pub spark: Vec<i64> = [],
+}
+
+@derive(sql.Row)
+struct MetricRow { queue: str, at: i64, completed: i64, failed: i64, retried: i64, waiting: i64, active: i64, delayed: i64, run: str, wait: str }
+
+pub fn recent(source: str, now: i64) -> Map<str, Recent> needs { sql.Db } fails { sql.Error } {
+    let from = now - now % 300_000 - 11 * 300_000
+    let rows = sql"SELECT queue, at, completed, failed, retried, waiting, active, delayed, run, wait FROM metric WHERE step = $MINUTE AND source = $source AND at >= $from ORDER BY queue, at".query_as<MetricRow>()?
+    let out: Map<str, Recent> = Map.new()
+    let steps = edges()
+    let queue = ""
+    let now_at = Recent { spark: [0 for _ in 0..12] }
+    let run: Vec<i64> = []
+    for r in rows {
+        if r.queue != queue {
+            if !queue.is_empty() {
+                now_at.run_p95 = quantile(run, steps, 95)
+                out.insert(queue.clone(), now_at.clone())
+            }
+            queue = r.queue.clone()
+            now_at = Recent { spark: [0 for _ in 0..12] }
+            run = []
+        }
+        now_at.completed += r.completed
+        now_at.failed += r.failed
+        let slot = std.num.min(((r.at - from) / 300_000).to_u64(), 11)
+        now_at.spark[slot] += r.completed + r.failed
+        merge(mut run, histogram(r.run))
+    }
+    if !queue.is_empty() {
+        now_at.run_p95 = quantile(run, steps, 95)
+        out.insert(queue, now_at)
+    }
+    out
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Point {
+    pub at: i64,
+    pub completed: i64 = 0,
+    pub failed: i64 = 0,
+    pub retried: i64 = 0,
+    @std.Json(rename: "runP50") pub run_p50: Option<i64> = .None,
+    @std.Json(rename: "runP95") pub run_p95: Option<i64> = .None,
+    @std.Json(rename: "waitP95") pub wait_p95: Option<i64> = .None,
+    pub waiting: i64 = 0,
+    pub active: i64 = 0,
+    pub delayed: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Totals {
+    pub completed: i64 = 0,
+    pub failed: i64 = 0,
+    pub retried: i64 = 0,
+    @std.Json(rename: "runP95") pub run_p95: Option<i64> = .None,
+    @std.Json(rename: "waitP95") pub wait_p95: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Metrics { pub step_ms: i64, pub points: Vec<Point>, pub totals: Totals }
+
+pub fn metrics(source: str, queue: str, range: str, now: i64) -> Metrics needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    let (step, count, grain): (i64, i64, i64) = match range {
+        "1h" => (MINUTE, 60, MINUTE)
+        "6h" => (5 * MINUTE, 72, MINUTE)
+        "24h" => (15 * MINUTE, 96, MINUTE)
+        "7d" => (2 * HOUR, 84, HOUR)
+        "30d" => (6 * HOUR, 120, HOUR)
+        _ => fail drainboard.fault(.Invalid, "range must be 1h, 6h, 24h, 7d or 30d")
+    }
+    let from = now - now % step - (count - 1) * step
+    let rows = sql"""
+    SELECT queue, at, completed, failed, retried, waiting, active, delayed, run, wait FROM metric
+    WHERE step = $grain AND at >= $from AND ($source = '' OR source = $source) AND ($queue = '' OR queue = $queue) ORDER BY at
+    """.query_as<MetricRow>()?
+    let steps = edges()
+    let points: Vec<Point> = []
+    let totals = Totals {}
+    let all_run: Vec<i64> = []
+    let all_wait: Vec<i64> = []
+    let k: u64 = 0
+    for i in 0..count.to_u64() {
+        let p = Point { at: from + i.to_i64() * step }
+        let run: Vec<i64> = []
+        let wait: Vec<i64> = []
+        let samples: i64 = 0
+        let last: i64 = -1
+        while k < rows.len() && rows[k].at < p.at + step {
+            p.completed += rows[k].completed
+            p.failed += rows[k].failed
+            p.retried += rows[k].retried
+            p.waiting += rows[k].waiting
+            p.active += rows[k].active
+            p.delayed += rows[k].delayed
+            merge(mut run, histogram(rows[k].run))
+            merge(mut wait, histogram(rows[k].wait))
+            if rows[k].at != last { samples += 1 }
+            last = rows[k].at
+            k += 1
+        }
+        if samples > 1 {
+            p.waiting = p.waiting / samples
+            p.active = p.active / samples
+            p.delayed = p.delayed / samples
+        }
+        p.run_p50 = quantile(run, steps, 50)
+        p.run_p95 = quantile(run, steps, 95)
+        p.wait_p95 = quantile(wait, steps, 95)
+        totals.completed += p.completed
+        totals.failed += p.failed
+        totals.retried += p.retried
+        merge(mut all_run, run)
+        merge(mut all_wait, wait)
+        points.push(p)
+    }
+    totals.run_p95 = quantile(all_run, steps, 95)
+    totals.wait_p95 = quantile(all_wait, steps, 95)
+    Metrics { step_ms: step, points: points, totals: totals }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Group {
+    pub id: i64,
+    pub source: str,
+    pub queue: str,
+    pub job: str,
+    pub message: str,
+    pub status: str,
+    pub count: i64,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub spark: Vec<i64>,
+}
+
+@derive(sql.Row)
+struct GroupRow { id: i64, source: str, queue: str, job: str, message: str, status: str, total: i64, first_at: i64, last_at: i64 }
+
+@derive(sql.Row)
+struct HourRow { at: i64, total: i64 }
+
+fn group_from(r: GroupRow, now: i64) -> Group needs { sql.Db } fails { sql.Error } {
+    let from = now - now % HOUR - 23 * HOUR
+    let spark: Vec<i64> = [0 for _ in 0..24]
+    for h in sql"SELECT at, total FROM error_hour WHERE group_id = ${r.id} AND at >= $from".query_as<HourRow>()? {
+        spark[std.num.min(((h.at - from) / HOUR).to_u64(), 23)] += h.total
+    }
+    Group { id: r.id, source: r.source.clone(), queue: r.queue.clone(), job: r.job.clone(), message: r.message.clone(), status: r.status.clone(), count: r.total, first_at: r.first_at, last_at: r.last_at, spark: spark }
+}
+
+pub fn groups(status: str, source: str, queue: str, search: str, now: i64) -> Vec<Group> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+    SELECT id, source, queue, job, message, status, total, first_at, last_at FROM error_group
+    WHERE ($status = '' OR status = $status) AND ($source = '' OR source = $source) AND ($queue = '' OR queue = $queue)
+        AND ($search = '' OR instr(lower(message || ' ' || job), lower($search)) > 0)
+    ORDER BY last_at DESC LIMIT 200
+    """.query_as<GroupRow>()?
+    let out: Vec<Group> = []
+    for r in rows { out.push(group_from(r, now)?) }
+    out
+}
+
+@derive(sql.Row, Eq, Show, std.Json)
+pub struct GroupJob { pub id: str, pub at: i64, pub message: str }
+
+@derive(Eq, Show, std.Json)
+pub struct GroupDetail { pub group: Group, pub stack: str, pub jobs: Vec<GroupJob> }
+
+pub fn group(id: i64, now: i64) -> GroupDetail needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    let row = sql"SELECT id, source, queue, job, message, status, total, first_at, last_at FROM error_group WHERE id = $id".query_opt<GroupRow>()?
+    let .Some(found) = row else { fail drainboard.fault(.NotFound, "This error is no longer kept") }
+    GroupDetail {
+        group: group_from(found, now)?,
+        stack: sql"SELECT stack FROM error_group WHERE id = $id".scalar<str>()?,
+        jobs: sql"SELECT job AS id, at, message FROM error_job WHERE group_id = $id ORDER BY at DESC".query_as<GroupJob>()?,
+    }
+}
+
+pub fn set_status(id: i64, status: str) needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    if !(status is "open" | "resolved" | "ignored") { fail drainboard.fault(.Invalid, "status must be open, resolved or ignored") }
+    if sql"UPDATE error_group SET status = $status WHERE id = $id".exec()? == 0 { fail drainboard.fault(.NotFound, "This error is no longer kept") }
+}
+
+@derive(sql.Row, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Account { pub id: i64, pub name: str, pub role: str, pub created_at: i64 }
+
+@derive(sql.Row)
+pub struct Secret { pub id: i64, pub password: str }
+
+pub fn accounts() -> Vec<Account> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, role, created_at FROM account ORDER BY id".query_as<Account>()? }
+
+pub fn secret(name: str) -> Option<Secret> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, password FROM account WHERE folded = ${std.text.ascii_lower_str(name)}".query_opt<Secret>()?
+}
+
+pub fn add_account(name: str, password: str, role: str, now: i64) -> Account needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    let made = try {
+        sql"INSERT INTO account(name, folded, password, role, created_at) VALUES($name, ${std.text.ascii_lower_str(name)}, $password, $role, $now) RETURNING id, name, role, created_at".returning_one<Account>()?
+    } catch {
+        sql.Error.UniqueViolation { .. } => fail drainboard.fault(.Conflict, "Someone already uses the name $name")
+        e => fail e
+    }
+    made
+}
+
+pub fn remove_account(id: i64) needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    let removed = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let n = tx.exec(sql"DELETE FROM account WHERE id = $id AND (role <> 'admin' OR (SELECT count(*) FROM account WHERE role = 'admin') > 1)")?
+        if n > 0 { let _ = tx.exec(sql"DELETE FROM session WHERE account_id = $id")? }
+        n
+    })?
+    if removed == 0 { fail drainboard.fault(.Conflict, "The last admin cannot be removed") }
+}
+
+pub fn set_role(id: i64, role: str) -> Account needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    let changed = sql"UPDATE account SET role = $role WHERE id = $id AND (role <> 'admin' OR $role = 'admin' OR (SELECT count(*) FROM account WHERE role = 'admin') > 1) RETURNING id, name, role, created_at".returning_opt<Account>()?
+    changed ?? fail drainboard.fault(.Conflict, "Drainboard needs at least one admin")
+}
+
+pub fn open_session(hash: str, account: i64, expires: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO session(hash, account_id, expires_at) VALUES($hash, $account, $expires)".exec()?
+}
+
+pub fn close_session(hash: str) needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM session WHERE hash = $hash".exec()? }
+
+@derive(sql.Row)
+pub struct Holder { pub name: str, pub role: str }
+
+pub fn session_holder(hash: str, now: i64) -> Option<Holder> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT a.name, a.role FROM session s JOIN account a ON a.id = s.account_id WHERE s.hash = $hash AND s.expires_at > $now".query_opt<Holder>()?
+}
+
+pub fn token_holder(hash: str, now: i64) -> Option<Holder> needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE token SET used_at = $now WHERE hash = $hash AND (used_at IS NULL OR used_at < ${now - MINUTE})".exec()?
+    sql"SELECT name, role FROM token WHERE hash = $hash".query_opt<Holder>()?
+}
+
+@derive(sql.Row, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Token { pub id: i64, pub name: str, pub role: str, pub created_at: i64, pub used_at: Option<i64> }
+
+pub fn tokens() -> Vec<Token> needs { sql.Db } fails { sql.Error } { sql"SELECT id, name, role, created_at, used_at FROM token ORDER BY id".query_as<Token>()? }
+
+pub fn add_token(name: str, hash: str, role: str, now: i64) -> Token needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO token(name, hash, role, created_at) VALUES($name, $hash, $role, $now) RETURNING id, name, role, created_at, used_at".returning_one<Token>()?
+}
+
+pub fn remove_token(id: i64) needs { sql.Db } fails { sql.Error, drainboard.Fault } {
+    if sql"DELETE FROM token WHERE id = $id".exec()? == 0 { fail drainboard.fault(.NotFound, "This token was already removed") }
+}
+
+@derive(sql.Row, Eq, Show, std.Json)
+pub struct Entry { pub id: i64, pub at: i64, pub actor: str, pub action: str, pub target: str, pub detail: str }
+
+pub fn note(actor: str, action: str, target: str, detail: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO audit(at, actor, action, target, detail) VALUES($now, $actor, $action, $target, $detail)".exec()?
+}
+
+pub fn entries(before: i64) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, at, actor, action, target, detail FROM audit WHERE $before = 0 OR id < $before ORDER BY id DESC LIMIT 100".query_as<Entry>()?
+}

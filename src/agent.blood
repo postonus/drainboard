@@ -1,0 +1,127 @@
+namespace drainboard.agent
+
+const GUIDE: str = "Drainboard shows background jobs from every connected queue system. Start with list_queues or list_errors. A job is addressed by source, queue and id. Payload fields that look secret arrive as [redacted]; send [redacted] back in an edit to keep the stored value."
+
+const QUEUE: str = "\"source\":{\"type\":\"string\"},\"queue\":{\"type\":\"string\"}"
+const STATES: str = "{\"type\":\"string\",\"enum\":[\"waiting\",\"active\",\"delayed\",\"retrying\",\"blocked\",\"completed\",\"failed\",\"cancelled\"]}"
+
+pub shareable service Desk {
+    fn open(req: http.Request) -> (http.Response, Option<(u64, mcp.Tool.Call)>) fails { drainboard.Fault };
+    fn finish(stream: u64, move result: mcp.Tool.Result) -> http.Response;
+}
+
+struct Held { server: mcp.http.Server, waiting: std.BTreeMap<u64, mcp.http.Response> }
+
+fn hold(server: mcp.http.Server) -> std.sync.Mutex<Held> { std.sync.Mutex.new(Held { server: server.clone(), waiting: std.BTreeMap.new() }) }
+
+pub layer DeskOf(server: mcp.http.Server): Desk needs { std.sys.Clock, std.sys.Random } {
+    let held: std.sync.Mutex<Held> = hold(server)
+
+    fn open(req: http.Request) -> (http.Response, Option<(u64, mcp.Tool.Call)>) fails { drainboard.Fault } {
+        held.with { mut h =>
+            let outcome = h.server.handle_http(req) catch { _ => fail drainboard.fault(.Invalid, "That is not an MCP request") }
+            let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+            if move event is .Some(.CallTool { call }) {
+                if stream_id is .Some(id) {
+                    h.waiting.insert(id, move response)
+                    return (http.Response.empty(202), .Some((id, call)))
+                }
+            }
+            (h.server.finish_http_response(move response), .None)
+        }
+    }
+    fn finish(stream: u64, move result: mcp.Tool.Result) -> http.Response {
+        held.with { mut h =>
+            let .Some(response) = h.waiting.remove(stream) else { return http.Response.status(500) }
+            let _ = h.server.reply_tool(stream, result.clone())
+            h.server.finish_http_response(move response)
+        }
+    }
+}
+
+fn tool(name: str, about: str, properties: str, required: str, reads: bool) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{$properties},\"required\":[$required]}")?
+    mcp.Tool.new(name.clone(), about.clone(), move schema)
+        .with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(reads), destructive_hint: .Some(name == "run_action"), open_world_hint: .Some(false) })
+}
+
+fn tools(changes: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
+    let out = [
+        tool("list_sources", "List connected queue systems, their health, and the states and actions each supports.", "", "", true)?,
+        tool("list_queues", "List every queue with job counts per state, whether it is paused, and the last hour of throughput.", "\"source\":{\"type\":\"string\"}", "", true)?,
+        tool("list_errors", "List failures grouped by cause, newest first. The best place to start when something is broken.", "\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\",\"ignored\"]},$QUEUE,\"search\":{\"type\":\"string\"}", "", true)?,
+        tool("get_error", "Get one error group with its stack trace and recent failed job ids.", "\"id\":{\"type\":\"integer\"}", "\"id\"", true)?,
+        tool("list_jobs", "List the jobs of a queue in one state. Pass search to match the name, payload or error.", "$QUEUE,\"state\":$STATES,\"search\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\",\"maximum\":200}", "\"source\",\"queue\",\"state\"", true)?,
+        tool("get_job", "Get one job with its payload, failures, logs, result and relatives.", "$QUEUE,\"id\":{\"type\":\"string\"}", "\"source\",\"queue\",\"id\"", true)?,
+        tool("find_job", "Find a job by exact id when its queue is unknown.", "\"id\":{\"type\":\"string\"}", "\"id\"", true)?,
+        tool("get_metrics", "Get throughput, run time and wait time percentiles, and depth over a time range.", "$QUEUE,\"range\":{\"type\":\"string\",\"enum\":[\"1h\",\"6h\",\"24h\",\"7d\",\"30d\"]}", "", true)?,
+        tool("list_schedules", "List recurring schedules with their next run.", "", "", true)?,
+    ]
+    if changes {
+        out.push(tool("run_action", "Change jobs or a queue. retry, promote, cancel, remove and edit take job ids. enqueue takes name and data. pause, resume and retry_all act on the whole queue. clean deletes every job in a state for good. remove_schedule takes schedule ids.",
+            "$QUEUE,\"type\":{\"type\":\"string\",\"enum\":[\"retry\",\"promote\",\"cancel\",\"remove\",\"edit\",\"enqueue\",\"pause\",\"resume\",\"retry_all\",\"clean\",\"remove_schedule\"]},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"state\":$STATES,\"name\":{\"type\":\"string\"},\"data\":{},\"delayMs\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"attempts\":{\"type\":\"integer\"}",
+            "\"source\",\"queue\",\"type\"", false)?)
+        out.push(tool("retry_error", "Retry the recent failed jobs of one error group.", "\"id\":{\"type\":\"integer\"}", "\"id\"", false)?)
+    }
+    out.push(tool("set_error_status", "Resolve, ignore or reopen an error group. A resolved group opens again when it recurs.", "\"id\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\",\"ignored\"]}", "\"id\",\"status\"", false)?)
+    out
+}
+
+pub fn server(settings: drainboard.api.Settings) -> mcp.http.Server fails { drainboard.Fault } {
+    try {
+        let catalog = mcp.Catalog.new(tools: tools(settings.allow_actions)?)?
+        let config = mcp.Session.Config.new("drainboard", settings.version.clone())
+        config.instructions = .Some(GUIDE)
+        mcp.http.Server.new(mcp.http.Server.Config { session: config, origin: .AllowAny }, move catalog)?
+    } catch {
+        mcp.Error { message, .. } => fail drainboard.fault(.Internal, "MCP could not start: $message")
+        mcp.http.Error { message, .. } => fail drainboard.fault(.Internal, "MCP could not start: $message")
+    }
+}
+
+@derive(std.Json)
+struct Asked {
+    source: str = "",
+    queue: str = "",
+    id: std.json.Value = .Null,
+    status: str = "",
+    search: str = "",
+    state: str = "",
+    offset: i64 = 0,
+    limit: i64 = 20,
+    range: str = "1h",
+}
+
+fn answer(settings: drainboard.api.Settings, who: drainboard.api.Person, call: mcp.Tool.Call) -> str needs { drainboard.api.Needs } fails { drainboard.Fault } {
+    let asked = call.decode<Asked>() catch { e => fail drainboard.fault(.Invalid, "The arguments do not match: $e") }
+    let id = asked.id.as_i64() ?? 0
+    let text_id = asked.id.as_str() ?? "$id"
+    match call.name {
+        "list_sources" => std.json.encode(drainboard.api.sources())
+        "list_queues" => std.json.encode(drainboard.api.queues(asked.source))
+        "list_errors" => std.json.encode(drainboard.api.errors(if asked.status.is_empty() { "open" } else { asked.status.clone() }, asked.source, asked.queue, asked.search)?)
+        "get_error" => std.json.encode(drainboard.api.error_detail(id)?)
+        "list_jobs" => std.json.encode(drainboard.api.jobs(settings, asked.source, drainboard.api.job_query(asked.queue, asked.state, asked.search, "${asked.offset}", "${asked.limit}")?)?)
+        "get_job" => std.json.encode(drainboard.api.job(settings, asked.source, asked.queue, text_id)?)
+        "find_job" => std.json.encode(drainboard.api.find(settings, text_id))
+        "get_metrics" => std.json.encode(drainboard.api.metrics(settings, asked.source, asked.queue, asked.range)?)
+        "list_schedules" => std.json.encode(drainboard.api.schedules(settings))
+        "run_action" => {
+            let action = call.decode<drainboard.Action>() catch { e => fail drainboard.fault(.Invalid, "The arguments do not match: $e") }
+            std.json.encode(drainboard.api.act(settings, who, asked.source, action)?)
+        }
+        "retry_error" => std.json.encode(drainboard.api.retry_error(settings, who, id)?)
+        "set_error_status" => {
+            if who.role.rank() < drainboard.api.Role.Operator.rank() { fail drainboard.fault(.Forbidden, "This needs the operator role") }
+            std.json.encode(drainboard.api.set_error(id, who, asked.status)?)
+        }
+        _ => fail drainboard.fault(.NotFound, "There is no tool named ${call.name}")
+    }
+}
+
+pub fn converse(settings: drainboard.api.Settings, who: drainboard.api.Person, req: http.Request) -> http.Response needs { drainboard.api.Needs } fails { drainboard.Fault } {
+    let (reply, asked) = Desk.open(req)?
+    let .Some(call) = asked else { return reply }
+    let result = try { mcp.Tool.Result.text(answer(settings, who, call.1)?) } catch { f => mcp.Tool.Result.error(f.message.clone()) }
+    Desk.finish(call.0, move result)
+}

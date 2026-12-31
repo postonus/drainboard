@@ -1,0 +1,387 @@
+namespace drainboard.demo
+
+const KEPT_PER_QUEUE: u64 = 400
+const DAY_MS: i64 = 86_400_000
+
+struct Shape {
+    queue: str,
+    names: Vec<str>,
+    data: str,
+    per_minute: i64,
+    run_ms: i64,
+    workers: i64,
+    fail_percent: i64,
+    errors: Vec<str>,
+    stack: str,
+}
+
+pub struct Board {
+    shapes: Vec<Shape>,
+    jobs: Vec<drainboard.Job>,
+    due: Vec<i64>,
+    paused: Vec<str>,
+    log: Vec<drainboard.Event>,
+    dropped: u64,
+    clock: i64,
+    seed: u64,
+    serial: i64,
+}
+
+fn shapes() -> Vec<Shape> {
+    [
+        Shape {
+            queue: "emails", names: ["welcome", "receipt", "password-reset"], data: "{\"to\":\"ada@example.com\",\"template\":\"TEMPLATE\",\"locale\":\"en\",\"apiKey\":\"key_demo_4f1b\"}",
+            per_minute: 42, run_ms: 420, workers: 4, fail_percent: 3,
+            errors: ["Mailbox unavailable for recipient SERIAL", "SMTP timeout after 10000 ms"],
+            stack: "    at SmtpClient.send (/app/src/mail/smtp.ts:88:13)\n    at async sendEmail (/app/src/jobs/emails.ts:31:5)",
+        },
+        Shape {
+            queue: "image-resize", names: ["thumbnail", "hero"], data: "{\"assetId\":\"asset_SERIAL\",\"width\":1600,\"format\":\"avif\"}",
+            per_minute: 26, run_ms: 3800, workers: 2, fail_percent: 5,
+            errors: ["Input buffer contains unsupported image format"],
+            stack: "    at Sharp.toBuffer (/app/node_modules/sharp/lib/output.js:163:17)\n    at resize (/app/src/jobs/images.ts:54:22)",
+        },
+        Shape {
+            queue: "payments", names: ["capture", "refund"], data: "{\"orderId\":\"ord_SERIAL\",\"amount\":4900,\"currency\":\"eur\",\"card\":{\"token\":\"tok_demo_91\"}}",
+            per_minute: 9, run_ms: 1300, workers: 2, fail_percent: 8,
+            errors: ["Card declined: insufficient funds for order SERIAL", "Payment provider returned 503"],
+            stack: "    at PaymentClient.request (/app/src/payments/client.ts:112:11)\n    at async capture (/app/src/jobs/payments.ts:47:18)",
+        },
+        Shape {
+            queue: "webhooks", names: ["deliver"], data: "{\"endpoint\":\"https://hooks.example.com/orders\",\"event\":\"order.paid\",\"attemptId\":\"SERIAL\"}",
+            per_minute: 60, run_ms: 260, workers: 5, fail_percent: 6,
+            errors: ["Endpoint replied 500", "getaddrinfo ENOTFOUND hooks.example.com"],
+            stack: "    at deliver (/app/src/jobs/webhooks.ts:72:9)\n    at async Worker.process (/app/src/worker.ts:19:3)",
+        },
+        Shape {
+            queue: "reports", names: ["hourly-usage", "export-csv"], data: "{\"workspace\":\"ws_SERIAL\",\"from\":\"2026-12-01\",\"to\":\"2026-12-31\"}",
+            per_minute: 3, run_ms: 14_000, workers: 1, fail_percent: 4,
+            errors: ["Query cancelled: statement timeout"],
+            stack: "    at Pool.query (/app/src/db/pool.ts:41:15)\n    at async buildReport (/app/src/jobs/reports.ts:66:20)",
+        },
+    ]
+}
+
+pub fn Board.new(now: i64) -> Board {
+    let b = Board { shapes: shapes(), jobs: [], due: [], paused: [], log: [], dropped: 0, clock: now - 600_000, seed: 0x9e37_79b9_7f4a_7c15, serial: 1000 }
+    b.backfill(now)
+    b.advance(now)
+    b
+}
+
+@overflow(wrap)
+fn Board.roll(mut b: Board, below: i64) -> i64 {
+    b.seed = b.seed ^ (b.seed << 13)
+    b.seed = b.seed ^ (b.seed >> 7)
+    b.seed = b.seed ^ (b.seed << 17)
+    ((b.seed >> 1) % std.num.max(below, 1).to_u64()).to_i64()
+}
+
+fn Board.backfill(mut b: Board, now: i64) {
+    let at = now - DAY_MS
+    while at < now - 600_000 {
+        for i in 0..b.shapes.len() {
+            let hour = (at / 3_600_000) % 24
+            let busy = 40 + 5 * (if hour < 12 { hour } else { 24 - hour })
+            let total = b.shapes[i].per_minute * 5 * busy / 100 + b.roll(4)
+            let failed = total * b.shapes[i].fail_percent / 100 + (if b.roll(100) < b.shapes[i].fail_percent * 3 { 1 } else { 0 })
+            for part in [0i64, 1, 2, 3] {
+                let run = b.shapes[i].run_ms * (55 + b.roll(110)) / 100
+                let wait = 40 + b.roll(900)
+                b.log.push(drainboard.Event { queue: b.shapes[i].queue.clone(), kind: .Completed, at: at + part * 60_000, count: std.num.max((total - failed) / 4, 1), run_ms: .Some(run), wait_ms: .Some(wait) })
+            }
+            if failed > 0 {
+                let e = b.failure(i, b.serial)
+                b.serial += 1
+                b.log.push(drainboard.Event {
+                    queue: b.shapes[i].queue.clone(), kind: .Failed, at: at + 200_000, job_id: "${b.serial}", name: b.shapes[i].names[0].clone(), count: failed,
+                    run_ms: .Some(b.shapes[i].run_ms), wait_ms: .Some(90), message: e, stack: "Error: $e\n${b.shapes[i].stack}",
+                })
+            }
+        }
+        at += 300_000
+    }
+}
+
+fn Board.failure(mut b: Board, shape: u64, serial: i64) -> str {
+    let pick = b.roll(b.shapes[shape].errors.len().to_i64()).to_u64()
+    b.shapes[shape].errors[pick].replace("SERIAL", "$serial")
+}
+
+fn Board.add(mut b: Board, shape: u64, at: i64) {
+    b.serial += 1
+    let pick = b.roll(b.shapes[shape].names.len().to_i64()).to_u64()
+    let name = b.shapes[shape].names[pick].clone()
+    let later = b.roll(100) < 6
+    let wait = if later { 60_000 + b.roll(1_800_000) } else { 0 }
+    b.jobs.push(drainboard.Job {
+        queue: b.shapes[shape].queue.clone(),
+        id: "${b.serial}",
+        name: name,
+        state: if later { .Delayed } else { .Waiting },
+        max_attempts: 3,
+        created_at: .Some(at),
+        run_at: if later { .Some(at + wait) } else { .None },
+        data: b.shapes[shape].data.replace("SERIAL", "${b.serial}").replace("TEMPLATE", name),
+        options: "{\"attempts\":3,\"backoff\":{\"type\":\"exponential\",\"delay\":1000}}",
+    })
+    b.due.push(at + wait)
+}
+
+fn Board.finish(mut b: Board, shape: u64, i: u64, at: i64) {
+    let started = b.jobs[i].started_at ?? at
+    let failed = b.roll(100) < b.shapes[shape].fail_percent
+    b.jobs[i].finished_at = .Some(at)
+    b.jobs[i].state = if failed { .Failed } else { .Completed }
+    b.jobs[i].progress = "100"
+    let event = drainboard.Event {
+        queue: b.jobs[i].queue.clone(), kind: if failed { .Failed } else { .Completed }, at: at, job_id: b.jobs[i].id.clone(), name: b.jobs[i].name.clone(),
+        run_ms: .Some(at - started), wait_ms: .Some(std.num.max(started - (b.jobs[i].run_at ?? b.jobs[i].created_at ?? started), 0)),
+    }
+    if failed {
+        let message = b.failure(shape, b.serial)
+        let stack = "Error: $message\n${b.shapes[shape].stack}"
+        b.jobs[i].attempts = 3
+        b.jobs[i].progress = "40"
+        b.jobs[i].error = message.clone()
+        b.jobs[i].failures = [drainboard.Failure { at: .Some(at), attempt: 3, message: message.clone(), stack: stack.clone() }]
+        event.message = message
+        event.stack = stack
+    } else {
+        b.jobs[i].result = "{\"ok\":true,\"ms\":${at - started}}"
+    }
+    b.log.push(event)
+}
+
+fn Board.step(mut b: Board, at: i64) {
+    for s in 0..b.shapes.len() {
+        if b.roll(60) < b.shapes[s].per_minute { b.add(s, at) }
+        let stopped = b.paused.contains(b.shapes[s].queue)
+        let running: i64 = 0
+        for i in 0..b.jobs.len() {
+            if b.jobs[i].queue != b.shapes[s].queue { continue }
+            match b.jobs[i].state {
+                .Active => if b.due[i] <= at { b.finish(s, i, b.due[i]) } else { running += 1 }
+                .Delayed => if b.due[i] <= at { b.jobs[i].state = .Waiting }
+                _ => ()
+            }
+        }
+        for i in 0..b.jobs.len() {
+            if stopped || running >= b.shapes[s].workers { break }
+            if b.jobs[i].queue != b.shapes[s].queue || !(b.jobs[i].state is .Waiting) { continue }
+            running += 1
+            b.jobs[i].state = .Active
+            b.jobs[i].attempts = 1
+            b.jobs[i].started_at = .Some(at)
+            b.jobs[i].worker = "worker-${1 + b.roll(3)}"
+            b.jobs[i].logs = ["Picked up by ${b.jobs[i].worker}", "Started ${b.jobs[i].name}"]
+            b.due[i] = at + b.shapes[s].run_ms * (55 + b.roll(110)) / 100
+        }
+    }
+}
+
+fn Board.prune(mut b: Board) {
+    for s in 0..b.shapes.len() {
+        let ended: u64 = 0
+        for j in b.jobs { if j.queue == b.shapes[s].queue && j.state is .Completed | .Failed | .Cancelled { ended += 1 } }
+        while ended > KEPT_PER_QUEUE {
+            let at = b.position(b.shapes[s].queue, "") ?? break
+            b.drop_at(at)
+            ended -= 1
+        }
+    }
+    if b.log.len() > 20_000 {
+        b.log = [e.clone() for e in b.log.slice(10_000, b.log.len())]
+        b.dropped += 10_000
+    }
+}
+
+fn Board.drop_at(mut b: Board, at: u64) {
+    let _ = try b.jobs.remove(at)
+    let _ = try b.due.remove(at)
+}
+
+fn Board.position(b: Board, queue: str, id: str) -> Option<u64> {
+    for i in 0..b.jobs.len() {
+        if b.jobs[i].queue != queue { continue }
+        if id.is_empty() && b.jobs[i].state is .Completed | .Failed | .Cancelled { return .Some(i) }
+        if b.jobs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Board.advance(mut b: Board, now: i64) {
+    if now - b.clock > 900_000 { b.clock = now - 900_000 }
+    while b.clock + 1000 <= now {
+        b.clock += 1000
+        b.step(b.clock)
+    }
+    b.prune()
+}
+
+pub fn info() -> drainboard.Info {
+    drainboard.Info {
+        kind: "demo",
+        version: "",
+        states: [.Waiting, .Active, .Delayed, .Completed, .Failed, .Cancelled],
+        actions: [.Retry, .Promote, .Cancel, .Remove, .Edit, .Enqueue, .Pause, .Resume, .RetryAll, .Clean],
+        schedules: true,
+        note: "Simulated jobs. Nothing here is real.",
+    }
+}
+
+pub fn Board.snapshot(b: Board) -> Vec<drainboard.QueueNow> {
+    let out: Vec<drainboard.QueueNow> = []
+    for s in b.shapes {
+        let c = drainboard.Counts {}
+        let oldest: Option<i64> = .None
+        for j in b.jobs {
+            if j.queue != s.queue { continue }
+            match j.state {
+                .Waiting => {
+                    c.waiting += 1
+                    if oldest is .None { oldest = j.created_at }
+                }
+                .Active => c.active += 1
+                .Delayed => c.delayed += 1
+                .Completed => c.completed += 1
+                .Failed => c.failed += 1
+                .Cancelled => c.cancelled += 1
+                _ => ()
+            }
+        }
+        out.push(drainboard.QueueNow { name: s.queue.clone(), paused: b.paused.contains(s.queue), counts: c, oldest_waiting: oldest })
+    }
+    out
+}
+
+pub fn Board.page(b: Board, q: drainboard.JobQuery) -> drainboard.JobPage {
+    let needle = std.text.ascii_lower_str(q.search)
+    let newest = q.state is .Completed | .Failed | .Cancelled
+    let hits: i64 = 0
+    let out: Vec<drainboard.Job> = []
+    for k in 0..b.jobs.len() {
+        let i = if newest { b.jobs.len() - 1 - k } else { k }
+        if b.jobs[i].queue != q.queue || b.jobs[i].state != q.state { continue }
+        if !needle.is_empty() && !drainboard.bullmq.matches(b.jobs[i], needle) { continue }
+        if hits >= q.offset && hits < q.offset + q.limit { out.push(b.jobs[i].clone()) }
+        hits += 1
+    }
+    drainboard.JobPage { jobs: out, total: hits, scanned: if needle.is_empty() { 0 } else { hits }, more: q.offset + q.limit < hits }
+}
+
+pub fn Board.job(b: Board, queue: str, id: str) -> drainboard.Job fails { drainboard.Fault } {
+    let at = b.position(queue, id) ?? fail drainboard.fault(.NotFound, "Job $id is not in $queue. It may have been removed after it finished.")
+    b.jobs[at].clone()
+}
+
+pub fn Board.schedules(b: Board) -> Vec<drainboard.Schedule> {
+    let hour = b.clock - b.clock % 3_600_000
+    [
+        drainboard.Schedule { queue: "reports", id: "hourly-usage", name: "hourly-usage", pattern: "0 * * * *", zone: "UTC", next_run: .Some(hour + 3_600_000), last_run: .Some(hour), data: "{\"scope\":\"all\"}" },
+        drainboard.Schedule { queue: "webhooks", id: "retry-sweep", name: "deliver", every_ms: 300_000, next_run: .Some(b.clock - b.clock % 300_000 + 300_000), last_run: .Some(b.clock - b.clock % 300_000), data: "{\"sweep\":true}" },
+    ]
+}
+
+pub fn Board.events(b: Board, cursor: str) -> drainboard.Events {
+    let from = (std.num.parse_i64(cursor) ?? 0).to_u64()
+    let skip = if from > b.dropped { std.num.min(from - b.dropped, b.log.len()) } else { 0 }
+    drainboard.Events { events: [e.clone() for e in b.log.slice(skip, b.log.len())], cursor: "${b.dropped + b.log.len()}" }
+}
+
+fn Board.requeue(mut b: Board, i: u64) {
+    b.jobs[i].state = .Waiting
+    b.jobs[i].error = ""
+    b.jobs[i].result = "null"
+    b.jobs[i].progress = "null"
+    b.jobs[i].started_at = .None
+    b.jobs[i].finished_at = .None
+    b.due[i] = b.clock
+}
+
+fn Board.one(mut b: Board, a: drainboard.Action, id: str) fails { drainboard.Fault } {
+    let i = b.position(a.queue, id) ?? fail drainboard.fault(.NotFound, "Job $id no longer exists")
+    match a.kind {
+        .Retry => if b.jobs[i].state is .Failed | .Completed { b.requeue(i) } else { fail drainboard.fault(.Conflict, "Job $id has already left that state") }
+        .Promote => if b.jobs[i].state is .Delayed { b.requeue(i) } else { fail drainboard.fault(.Conflict, "Job $id is no longer delayed") }
+        .Cancel => {
+            b.jobs[i].state = .Cancelled
+            b.jobs[i].finished_at = .Some(b.clock)
+        }
+        .Edit => b.jobs[i].data = a.data.clone()
+        _ => if b.jobs[i].state is .Active { fail drainboard.fault(.Conflict, "Job $id is locked by a worker") } else { b.drop_at(i) }
+    }
+}
+
+pub fn Board.act(mut b: Board, a: drainboard.Action) -> drainboard.ActionResult fails { drainboard.Fault } {
+    let out = drainboard.ActionResult {}
+    match a.kind {
+        .Pause | .Resume => {
+            b.paused.retain(|q| q != a.queue)
+            if a.kind is .Pause { b.paused.push(a.queue.clone()) }
+            out.affected = 1
+        }
+        .RetryAll => {
+            for i in 0..b.jobs.len() {
+                if b.jobs[i].queue != a.queue || !(b.jobs[i].state is .Failed) { continue }
+                b.requeue(i)
+                out.affected += 1
+            }
+        }
+        .Clean => {
+            let i = b.jobs.len()
+            while i > 0 {
+                i -= 1
+                if b.jobs[i].queue != a.queue || b.jobs[i].state != (a.state ?? .Completed) { continue }
+                b.drop_at(i)
+                out.affected += 1
+            }
+        }
+        .Enqueue => {
+            b.serial += 1
+            b.jobs.push(drainboard.Job {
+                queue: a.queue.clone(), id: "${b.serial}", name: a.name.clone(), state: if a.delay_ms > 0 { .Delayed } else { .Waiting }, priority: a.priority,
+                max_attempts: std.num.max(a.attempts, 1), created_at: .Some(b.clock), run_at: if a.delay_ms > 0 { .Some(b.clock + a.delay_ms) } else { .None },
+                data: drainboard.json_or_text(a.data),
+            })
+            b.due.push(b.clock + a.delay_ms)
+            out.affected = 1
+            out.ids.push("${b.serial}")
+        }
+        .RemoveSchedule => fail drainboard.fault(.Unsupported, "Demo schedules cannot be removed")
+        _ => {
+            for id in a.ids {
+                match (try b.one(a, id)) {
+                    .Ok(_) => out.affected += 1
+                    .Err(f) => out.errors.push(drainboard.ActionError { id: id.clone(), message: f.message.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub shareable service Desk {
+    fn snapshot(now: i64) -> Vec<drainboard.QueueNow>;
+    fn page(q: drainboard.JobQuery) -> drainboard.JobPage;
+    fn job(queue: str, id: str) -> drainboard.Job fails { drainboard.Fault };
+    fn schedules() -> Vec<drainboard.Schedule>;
+    fn events(cursor: str) -> drainboard.Events;
+    fn act(a: drainboard.Action) -> drainboard.ActionResult fails { drainboard.Fault };
+}
+
+pub layer DeskOf(move board: Board): Desk {
+    let held: std.sync.Mutex<Board> = std.sync.Mutex.new(move board)
+
+    fn snapshot(now: i64) -> Vec<drainboard.QueueNow> {
+        held.with { mut b =>
+            b.advance(now)
+            b.snapshot()
+        }
+    }
+    fn page(q: drainboard.JobQuery) -> drainboard.JobPage { held.with { mut b => b.page(q) } }
+    fn job(queue: str, id: str) -> drainboard.Job fails { drainboard.Fault } { held.with { mut b => b.job(queue, id)? } }
+    fn schedules() -> Vec<drainboard.Schedule> { held.with { mut b => b.schedules() } }
+    fn events(cursor: str) -> drainboard.Events { held.with { mut b => b.events(cursor) } }
+    fn act(a: drainboard.Action) -> drainboard.ActionResult fails { drainboard.Fault } { held.with { mut b => b.act(a)? } }
+}

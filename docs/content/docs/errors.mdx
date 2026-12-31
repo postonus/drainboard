@@ -1,0 +1,17 @@
+---
+title: Errors
+description: Failures grouped by cause, so one bug is one line.
+---
+
+![The errors page, with failures grouped by cause](/errors.png)
+
+Drainboard puts failures together when they come from the same queue and job name, with the same message and the same top line in the stack trace. Numbers, ids, email addresses and quoted text are ignored, so `Mailbox 3 is full` and `Mailbox 7 is full` are one error.
+
+Open an error to see its stack trace, how often it happened in the last 24 hours, and the jobs it hit. **Retry** runs up to 200 of the most recent ones again.
+
+## Triage
+
+- **Resolve** an error once you have shipped a fix. If it happens again, it reopens.
+- **Ignore** an error you accept. It stays out of the way until you reopen it.
+
+Errors that have not happened for 30 days are removed, except the ignored ones.
