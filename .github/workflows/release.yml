@@ -18,7 +18,8 @@ jobs:
         with: { version: 10.20.0 }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: { node-version: 24 }
-      - run: grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - run: |
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
       - run: tools/blood.sh
       - run: tools/build.sh --release
         env: { BLOOD_CPU: generic }
