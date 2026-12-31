@@ -35,3 +35,7 @@ The HTTP library does not tell us the client's address, so tries are counted per
 ## Agents get a token, never a cookie
 
 `/mcp` accepts only bearer tokens, so a web page cannot use somebody's sign-in to reach it.
+
+## The film plays from memory
+
+Cloudflare Pages ignores requests for part of a file, and Safari will not play a video without them. The home page fetches the whole film, under 1 MB, and plays it from memory.
