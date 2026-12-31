@@ -1,5 +1,6 @@
 import { createFileRoute, notFound } from '@tanstack/react-router';
 import { createServerFn } from '@tanstack/react-start';
+import { staticFunctionMiddleware } from '@tanstack/start-static-server-functions';
 import { docsClient, source } from '@/lib/source';
 import {
   DocsBody,
@@ -9,7 +10,7 @@ import {
   MarkdownCopyButton,
   ViewOptionsPopover,
 } from 'fumadocs-ui/layouts/docs/page';
-import { appName, getPageImageUrl, gitConfig } from '@/lib/shared';
+import { appName, siteUrl, getPageImageUrl, gitConfig } from '@/lib/shared';
 import type { OpenAPIPageProps_Preloaded } from 'fumadocs-openapi/ui';
 import { Suspense, use } from 'react';
 import { useMDXComponents } from '@/components/mdx';
@@ -29,7 +30,7 @@ export const Route = createFileRoute('/docs/$')({
       ? [
           { title: `${loaderData.title} | ${appName}` },
           { name: 'description', content: loaderData.description },
-          { property: 'og:image', content: loaderData.imageUrl },
+          { property: 'og:image', content: siteUrl + loaderData.imageUrl },
         ]
       : [],
   }),
@@ -39,6 +40,7 @@ const serverLoader = createServerFn({
   method: 'GET',
 })
   .validator((slugs: string[]) => slugs)
+  .middleware([staticFunctionMiddleware])
   .handler(async ({ data: slugs }) => {
     const page = source.getPage(slugs);
     if (!page) throw notFound();

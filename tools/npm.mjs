@@ -5,6 +5,7 @@ const platforms = { 'darwin-arm64': 'darwin-arm64', 'linux-x64': 'linux-amd64', 
 const shared = {
   version,
   license: 'Apache-2.0',
+  homepage: 'https://drainboard.pages.dev',
   repository: { type: 'git', url: 'git+https://github.com/postonus/drainboard.git' },
 }
 

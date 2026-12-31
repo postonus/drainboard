@@ -2,7 +2,9 @@
 
 Every job queue on one board. Find what failed, fix the payload, run it again.
 
-![The Drainboard overview](docs/public/overview-light.png)
+![The Drainboard overview](https://drainboard.pages.dev/overview-light.png)
+
+[Docs](https://drainboard.pages.dev)
 
 ```sh
 npx drainboard --demo
@@ -14,7 +16,7 @@ Then open http://127.0.0.1:7777. To connect a real queue:
 npx drainboard --source shop=bullmq+redis://127.0.0.1:6379
 ```
 
-- **Works with BullMQ and pg-boss.** Any other queue can join through a [small HTTP protocol](docs/content/docs/sources/http.mdx).
+- **Works with BullMQ and pg-boss.** Any other queue can join through a [small HTTP protocol](https://drainboard.pages.dev/docs/sources/http).
 - **Failures grouped by cause**, with stack traces and one-click retry.
 - **Edit and retry** a job with a bad payload.
 - **30 days of history** in one SQLite file: throughput, run time, wait time.
@@ -24,7 +26,7 @@ npx drainboard --source shop=bullmq+redis://127.0.0.1:6379
 
 ## Alpha
 
-Drainboard and Blood are both young. Drainboard listens on your own machine and changes nothing until you start it with `--allow-actions`. Begin with a staging queue. [What alpha means](docs/content/docs/limits.mdx).
+Drainboard and Blood are both young. Drainboard listens on your own machine and changes nothing until you start it with `--allow-actions`. Begin with a staging queue. [What alpha means](https://drainboard.pages.dev/docs/limits).
 
 ## Build it yourself
 

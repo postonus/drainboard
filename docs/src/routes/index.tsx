@@ -1,7 +1,7 @@
 import { createFileRoute, Link } from '@tanstack/react-router';
 import { HomeLayout } from 'fumadocs-ui/layouts/home';
 import { baseOptions } from '@/lib/layout.shared';
-import { gitConfig } from '@/lib/shared';
+import { gitConfig, siteUrl } from '@/lib/shared';
 
 const description =
   'An open-source dashboard for BullMQ, pg-boss and any other job queue. Find what failed, fix the payload, run it again.';
@@ -9,7 +9,7 @@ const description =
 export const Route = createFileRoute('/')({
   component: Home,
   head: () => ({
-    meta: [{ title: 'Drainboard: every job queue on one board' }, { name: 'description', content: description }],
+    meta: [{ title: 'Drainboard: every job queue on one board' }, { name: 'description', content: description }, { property: 'og:image', content: `${siteUrl}/overview-light.png` }],
   }),
 });
 

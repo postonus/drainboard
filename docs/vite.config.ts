@@ -3,7 +3,6 @@ import { tanstackStart } from '@tanstack/react-start/plugin/vite';
 import { defineConfig } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { fumadocsMdx } from 'fumadocs-mdx/vite';
-import { nitro } from 'nitro/vite';
 
 export default defineConfig({
   server: {
@@ -13,15 +12,14 @@ export default defineConfig({
     fumadocsMdx(),
     tailwindcss(),
     tanstackStart({
+      sitemap: { enabled: true, host: 'https://drainboard.pages.dev' },
       prerender: {
         enabled: true,
+        autoSubfolderIndex: false,
         filter: ({ path }) => !/\.(txt|md)$/.test(path),
       },
     }),
     react(),
-    nitro({
-      preset: 'vercel',
-    }),
   ],
   resolve: {
     tsconfigPaths: true,

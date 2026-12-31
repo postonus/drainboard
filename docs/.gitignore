@@ -16,3 +16,4 @@ node_modules
 .tanstack
 
 .source/content/docs/api/
+dist
