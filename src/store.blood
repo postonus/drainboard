@@ -80,6 +80,7 @@ fn tallies(events: Vec<drainboard.Event>, step: i64, edges: Vec<i64>) -> Vec<Tal
     let out: Vec<Tally> = []
     let index: Map<str, u64> = Map.new()
     for e in events {
+        if e.kind is .Kept { continue }
         let at = e.at - e.at % step
         let key = "$at ${e.queue}"
         let spot = index.lookup(key) ?? out.len()
@@ -91,6 +92,7 @@ fn tallies(events: Vec<drainboard.Event>, step: i64, edges: Vec<i64>) -> Vec<Tal
             .Completed => out[spot].completed += e.count
             .Failed => out[spot].failed += e.count
             .Retried => out[spot].retried += e.count
+            .Kept => ()
         }
         if e.run_ms is .Some(ms) { add_sample(mut out[spot].run, edges, ms, e.count) }
         if e.wait_ms is .Some(ms) { add_sample(mut out[spot].wait, edges, ms, e.count) }
@@ -172,6 +174,29 @@ fn note_failure(source: str, e: drainboard.Event) needs { sql.Db } fails { sql.E
     let _ = sql"DELETE FROM error_job WHERE group_id = $id AND job NOT IN (SELECT job FROM error_job WHERE group_id = $id ORDER BY at DESC LIMIT 200)".exec()?
 }
 
+fn noted(source: str, e: drainboard.Event) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM error_job j JOIN error_group g ON g.id = j.group_id WHERE g.source = $source AND g.queue = ${e.queue} AND j.job = ${e.job_id}".scalar<i64>()? > 0
+}
+
+pub fn completed_since(source: str, queue: str, at: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(sum(completed), 0) FROM metric WHERE step = $MINUTE AND source = $source AND queue = $queue AND at > $at".scalar<i64>()?
+}
+
+@derive(sql.Row)
+struct OldGroup { id: i64, source: str, queue: str }
+
+fn prune_errors(before: i64, views: Vec<drainboard.View>) needs { sql.Db } fails { sql.Error } {
+    for g in sql"SELECT id, source, queue FROM error_group WHERE last_at < $before AND status <> 'ignored'".query_as<OldGroup>()? {
+        let held = false
+        for v in views {
+            if v.name != g.source { continue }
+            if v.seen_at is .None { held = true }
+            for q in v.queues { if q.name == g.queue && q.counts.failed > 0 { held = true } }
+        }
+        if !held { let _ = sql"DELETE FROM error_group WHERE id = ${g.id}".exec()? }
+    }
+}
+
 pub fn cursor(source: str) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT value FROM cursor WHERE source = $source".scalar_opt<str>()? ?? ""
 }
@@ -199,7 +224,7 @@ fn record_all(source: str, batch: drainboard.Events, queues: Vec<drainboard.Queu
             """.exec()?
         }
     }
-    for e in events { if e.kind is .Failed { note_failure(source, e)? } }
+    for e in events { if e.kind is .Failed || (e.kind is .Kept && !noted(source, e)?) { note_failure(source, e)? } }
     let _ = sql"INSERT INTO cursor(source, value) VALUES($source, ${batch.cursor}) ON CONFLICT(source) DO UPDATE SET value = excluded.value".exec()?
 }
 
@@ -209,11 +234,11 @@ pub fn record(source: str, batch: drainboard.Events, queues: Vec<drainboard.Queu
     })?
 }
 
-pub fn prune(now: i64) needs { sql.Db } fails { sql.Error } {
+pub fn prune(now: i64, views: Vec<drainboard.View>) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM metric WHERE step = $MINUTE AND at < ${now - 48 * HOUR}".exec()?
     let _ = sql"DELETE FROM metric WHERE step = $HOUR AND at < ${now - 30 * 24 * HOUR}".exec()?
     let _ = sql"DELETE FROM error_hour WHERE at < ${now - 30 * 24 * HOUR}".exec()?
-    let _ = sql"DELETE FROM error_group WHERE last_at < ${now - 30 * 24 * HOUR} AND status <> 'ignored'".exec()?
+    prune_errors(now - 30 * 24 * HOUR, views)?
     let _ = sql"DELETE FROM error_job WHERE group_id NOT IN (SELECT id FROM error_group)".exec()?
     let _ = sql"DELETE FROM session WHERE expires_at < $now".exec()?
     let _ = sql"DELETE FROM audit WHERE at < ${now - 365 * 24 * HOUR}".exec()?

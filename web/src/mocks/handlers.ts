@@ -17,6 +17,7 @@ import { stateSchema } from '@/lib/states'
 
 import {
   buildAudit,
+  buildDiagnosis,
   buildMetrics,
   buildSchedules,
   buildSources,
@@ -64,7 +65,7 @@ export function createHandlers(scenario: Scenario): HttpHandler[] {
     setupRequired: scenario.setup,
     actions: scenario.actions,
     demo: true,
-    version: '0.2.0',
+    version: '0.3.0',
   }
 
   const findQueue = (source: unknown, name: unknown) =>
@@ -88,7 +89,7 @@ export function createHandlers(scenario: Scenario): HttpHandler[] {
 
   function apply(source: string, action: Action): ActionResult {
     const queue = findQueue(source, action.queue)
-    const result: ActionResult = { affected: 0, ids: [], errors: [] }
+    const result: ActionResult = { affected: 0, ids: [], errors: [], dryRun: false, sample: [], warnings: [] }
     if (!queue) return result
     const each = (run: (job: Job) => void) => {
       for (const id of action.ids ?? []) {
@@ -224,6 +225,7 @@ export function createHandlers(scenario: Scenario): HttpHandler[] {
     ...open,
     guard,
     http.get(`${PATH}/sources`, () => HttpResponse.json(sources)),
+    http.get(`${PATH}/problems`, () => HttpResponse.json(buildDiagnosis(world.queues))),
     http.get(`${PATH}/queues`, () => HttpResponse.json(world.queues.map(toQueue))),
     http.get(`${PATH}/queues/:source/:queue/jobs`, ({ params, request }) => {
       const query = new URL(request.url).searchParams
@@ -316,7 +318,14 @@ export function createHandlers(scenario: Scenario): HttpHandler[] {
       if (!found) return problem(404, 'not_found', 'This error does not exist.')
       const failed = found.jobs.filter((job) => !LIVE.has(job.state))
       failed.forEach(restart)
-      return HttpResponse.json({ affected: failed.length, ids: [], errors: [] })
+      return HttpResponse.json({
+        affected: failed.length,
+        ids: [],
+        errors: [],
+        dryRun: false,
+        sample: [],
+        warnings: [],
+      })
     }),
     http.get(`${PATH}/schedules`, () => HttpResponse.json(schedules)),
     http.get(`${PATH}/users`, () => HttpResponse.json(users)),

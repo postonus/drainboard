@@ -168,6 +168,43 @@ pub fn info(config: Config, names: Vec<str>) -> drainboard.Info needs { drainboa
     }
 }
 
+const READS: u64 = 13
+
+@derive(std.Json)
+struct Planned { delay: i64 = 0 }
+
+fn ready_at(created: str, options: str) -> Option<i64> {
+    let planned = std.json.decode<Planned>(options) catch { std.json.Bad { .. } => Planned {} }
+    let .Some(at) = when(created) else { return .None }
+    .Some(drainboard.sane(at) + std.num.max(drainboard.sane(planned.delay), 0))
+}
+
+fn stream_time(v: redis.Value) -> Option<i64> {
+    let .Array(entries) = v else { return .None }
+    if entries.is_empty() { return .None }
+    let .Array(parts) = entries[0] else { return .None }
+    let id = text_of(parts[0])
+    when(drainboard.cut(id, 0, id.find("-") ?? id.len()))
+}
+
+const KEPT: u64 = 200
+
+fn kept(mut c: redis.Client, base: str, queue: str) -> Vec<drainboard.Event> needs { drainboard.Wire, tls.Tls } fails { drainboard.Fault } {
+    let ids = texts_of(command(mut c, ["ZREVRANGE", "$base:failed", "0", "${KEPT - 1}"])?)
+    let details = pipeline(mut c, [["HMGET", "$base:$id", "name", "failedReason", "finishedOn", "stacktrace"] for id in ids])?
+    let out: Vec<drainboard.Event> = []
+    for i in 0..ids.len() {
+        let f = texts_of(details[i])
+        if f.len() < 4 || f[2].is_empty() { continue }
+        let stacks = std.json.decode<Vec<str>>(f[3]) catch { std.json.Bad { .. } => [] }
+        out.push(drainboard.Event {
+            queue: queue.clone(), kind: .Kept, at: number(f[2]), job_id: ids[i].clone(), name: f[0].clone(), message: f[1].clone(),
+            stack: if stacks.is_empty() { "" } else { stacks[stacks.len() - 1].clone() },
+        })
+    }
+    out
+}
+
 fn connected(mut c: redis.Client) -> Option<Vec<str>> needs { drainboard.Wire, tls.Tls } {
     let reply = command(mut c, ["CLIENT", "LIST", "TYPE", "normal"]) catch { _ => return .None }
     let out: Vec<str> = []
@@ -203,19 +240,22 @@ pub fn snapshot(config: Config, names: Vec<str>) -> Vec<drainboard.QueueNow> nee
         commands.push(["HEXISTS", "$b:meta", "paused"])
         commands.push(["LINDEX", "$b:wait", "-1"])
         commands.push(["LINDEX", "$b:paused", "-1"])
+        commands.push(["ZRANGE", "$b:delayed", "0", "0", "WITHSCORES"])
+        commands.push(["XREVRANGE", "$b:events", "+", "-", "COUNT", "1"])
     }
     let r = pipeline(mut c, commands)?
     let fronts: Vec<Vec<str>> = []
     for i in 0..names.len() {
-        let front = text_of(r[i * 11 + 9])
-        let id = if front.is_empty() { text_of(r[i * 11 + 10]) } else { front }
-        fronts.push(["HMGET", "${config.prefix}:${names[i]}:$id", "timestamp", "delay"])
+        let front = text_of(r[i * READS + 9])
+        let id = if front.is_empty() { text_of(r[i * READS + 10]) } else { front }
+        fronts.push(["HMGET", "${config.prefix}:${names[i]}:$id", "timestamp", "opts"])
     }
     let ages = pipeline(mut c, fronts)?
     let clients = connected(mut c)
     let out: Vec<drainboard.QueueNow> = []
     for i in 0..names.len() {
-        let at = i * 11
+        let at = i * READS
+        let due = scored(r[at + 11])
         let age = texts_of(ages[i])
         out.push(drainboard.QueueNow {
             name: names[i].clone(),
@@ -228,7 +268,9 @@ pub fn snapshot(config: Config, names: Vec<str>) -> Vec<drainboard.QueueNow> nee
                 completed: int_of(r[at + 6]),
                 failed: int_of(r[at + 7]),
             },
-            oldest_waiting: if age.len() == 2 { when(age[0]) } else { .None },
+            oldest_waiting: if age.len() == 2 { ready_at(age[0], age[1]) } else { .None },
+            oldest_due: if due.is_empty() { .None } else { .Some(due[0].1 / 4096) },
+            last_activity: stream_time(r[at + 12]),
             workers: if clients is .Some(list) { .Some(workers_on(list, config.prefix, names[i])) } else { .None },
         })
     }
@@ -492,6 +534,9 @@ pub fn events(config: Config, names: Vec<str>, cursor: str, mut tracker: Tracker
         let base = "${config.prefix}:$name"
         let last = seen.lookup(name) ?? "0-0"
         let rounds: u64 = 0
+        let caught_up = false
+        let mark = "$name:kept"
+        let earlier = if seen.contains(mark) { [] } else { kept(mut c, base, name)? }
         while rounds < 20 {
             rounds += 1
             let .Array(entries) = command(mut c, ["XRANGE", "$base:events", "($last", "+", "COUNT", "$EVENT_BATCH"])? else { break }
@@ -539,7 +584,14 @@ pub fn events(config: Config, names: Vec<str>, cursor: str, mut tracker: Tracker
                 out[failed[k]].name = parts[0].clone()
                 if !stacks.is_empty() { out[failed[k]].stack = stacks[stacks.len() - 1].clone() }
             }
-            if entries.len() < EVENT_BATCH { break }
+            if entries.len() < EVENT_BATCH {
+                caught_up = true
+                break
+            }
+        }
+        if caught_up || seen.contains(mark) {
+            for e in earlier { out.push(e.clone()) }
+            next.insert(mark, "1")
         }
         next.insert(name.clone(), last)
     }

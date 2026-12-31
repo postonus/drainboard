@@ -39,3 +39,19 @@ The HTTP library does not tell us the client's address, so tries are counted per
 ## The film plays from memory
 
 Cloudflare Pages ignores requests for part of a file, and Safari will not play a video without them. The home page fetches the whole film, under 1 MB, and plays it from memory.
+
+## One place decides what is wrong
+
+The rules lived in the dashboard, so an agent saw raw counts and had to guess. They are in `src/diagnose.blood` now, and the dashboard, the API and MCP show the same answer. They are plain limits, not settings: five minutes late, seven days silent, three equal failures.
+
+## A retry is safe only after an outage
+
+A retry repeats whatever the code does, so most failures need a code change first. The exception is an outage: the message says timeout, refused or rate limited, it has stopped for 15 minutes, a worker is connected, and other jobs have finished since. Only then does `diagnose` offer the retry as safe.
+
+## Tokens cannot delete
+
+An agent can read a wrong instruction in a payload or an error message. A deleted job does not come back, so deleting needs a signed-in person, whatever the token's role. A token can run the dry run.
+
+## Old failures are read once
+
+BullMQ trims its event stream and pg-boss is read from one day back, so older failures were counted but had no error. On the first read of a queue the server also reads up to 200 of its failed jobs. They join the errors, never the charts, and a job already recorded is not counted twice.

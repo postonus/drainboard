@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { PgBoss } from 'pg-boss'
-import { as, POSTGRES, startWithAdmin, until } from './server.mjs'
+import { as, asPerson, POSTGRES, startWithAdmin, until } from './server.mjs'
 
 test('pg-boss: an operator finds, fixes and controls real jobs', async (t) => {
   const schema = `drain_${process.pid}`
@@ -26,10 +26,16 @@ test('pg-boss: an operator finds, fixes and controls real jobs', async (t) => {
   const unwanted = await boss.send('reports', { n: 5 }, { startAfter: 3600 })
   await boss.schedule('reports', '0 6 * * *', { daily: true })
   await work()
+  await boss.createQueue('archive', { retryLimit: 0, deleteAfterSeconds: 90 * 86_400 })
+  const ancient = await boss.send('archive', { n: 0 })
+  await boss.fetch('archive')
+  await boss.fail('archive', ancient, { message: 'Disk is full' })
+  await boss.getDb().executeSql(`UPDATE ${schema}.job SET completed_on = now() - interval '40 days' WHERE id = '${ancient}'`)
 
   const separator = POSTGRES.includes('?') ? '&' : '?'
   const server = await startWithAdmin(t, ['--source', `boss=pgboss+${POSTGRES}${separator}schema=${schema}`, '--allow-actions'])
   const api = as(server, server.operator)
+  const person = asPerson(server)
   const counts = async () => (await api.get('/queues')).find((q) => q.name === 'reports')?.counts
   await until('three failures', async () => (await counts())?.failed === 3)
   assert.equal((await counts()).delayed, 2)
@@ -39,6 +45,12 @@ test('pg-boss: an operator finds, fixes and controls real jobs', async (t) => {
   const broken = await api.get(`/jobs/boss/reports/${found.jobs[0].id}`)
   assert.deepEqual([broken.data, broken.error], [{ n: 2, password: '[redacted]' }, 'Template 2 is missing'])
   await until('one error group', async () => (await api.get('/errors'))[0]?.count === 3)
+  const old = (await api.get('/errors')).find((group) => group.queue === 'archive')
+  assert.deepEqual([old.message, old.count], ['Disk is full', 1])
+  const { problems } = await api.get('/problems')
+  assert.deepEqual(problems.map(({ kind, queue, fix }) => [kind, queue, fix]), [['repeated_error', 'reports', 'code']])
+  const rehearsed = await api.act('boss', { type: 'retry_all', queue: 'reports', dryRun: true })
+  assert.deepEqual([rehearsed.dryRun, rehearsed.affected, (await counts()).failed], [true, 3, 3])
 
   healthy = true
   await api.act('boss', { type: 'edit', queue: 'reports', ids: [broken.id], data: { n: 22, password: '[redacted]' } })
@@ -67,8 +79,8 @@ test('pg-boss: an operator finds, fixes and controls real jobs', async (t) => {
   assert.equal((await api.get('/queues')).find((q) => q.name === 'reports').paused, true)
   await api.act('boss', { type: 'resume', queue: 'reports' })
   await until('history', async () => (await api.get('/metrics?source=boss&range=1h')).totals.completed >= 5)
-  assert.equal((await api.act('boss', { type: 'clean', queue: 'reports', state: 'completed' })).affected, 5)
+  assert.equal((await person.act('boss', { type: 'clean', queue: 'reports', state: 'completed' })).affected, 5)
   assert.equal((await api.get('/schedules'))[0].pattern, '0 6 * * *')
-  await api.act('boss', { type: 'remove_schedule', queue: 'reports', ids: [''] })
+  await person.act('boss', { type: 'remove_schedule', queue: 'reports', ids: [''] })
   assert.deepEqual(await api.get('/schedules'), [])
 })

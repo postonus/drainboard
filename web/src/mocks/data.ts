@@ -1,6 +1,7 @@
 import type {
   AuditEntry,
   Counts,
+  Diagnosis,
   ErrorGroup,
   Job,
   Metrics,
@@ -678,8 +679,46 @@ export function toQueue(queue: MockQueue): Queue {
     counts,
     oldestWaiting,
     workers: queue.workers,
+    oldestDue: null,
+    lastActivity: Date.now(),
     recent: { completed: totals.completed, failed: totals.failed, runP95: totals.runP95, spark },
   }
+}
+
+export function buildDiagnosis(queues: MockQueue[]): Diagnosis {
+  const problems = queues.map(toQueue).flatMap((queue): Diagnosis['problems'] => {
+    if (queue.counts.waiting === 0 || (!queue.paused && queue.workers !== 0)) return []
+    return [
+      {
+        kind: queue.paused ? 'paused' : 'no_worker',
+        source: queue.source,
+        queue: queue.name,
+        cause: queue.paused
+          ? `The queue is paused with ${queue.counts.waiting} jobs waiting.`
+          : 'Jobs are ready to run, but no worker is connected.',
+        evidence: {
+          waiting: queue.counts.waiting,
+          delayed: queue.counts.delayed,
+          failed: queue.counts.failed,
+          workers: queue.workers,
+          oldestWaiting: queue.oldestWaiting,
+          oldestDue: queue.oldestDue,
+          lastActivity: queue.lastActivity,
+          errorId: null,
+          failures: 0,
+          firstFailure: null,
+          lastFailure: null,
+        },
+        jobs: [],
+        advice: queue.paused
+          ? 'Somebody paused it. Ask them before you resume it.'
+          : 'Start or redeploy the worker for this queue.',
+        fix: 'person',
+        action: queue.paused ? { type: 'resume', queue: queue.name, ids: [] } : null,
+      },
+    ]
+  })
+  return { checked: queues.length, problems }
 }
 
 export function toGroup(group: MockGroup, queue: MockQueue | undefined, now = Date.now()) {

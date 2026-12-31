@@ -159,9 +159,9 @@ pub fn snapshot(config: Config) -> Vec<drainboard.QueueNow> needs { drainboard.W
             SELECT q.name AS queue, (to_jsonb(q)->>'paused_on') IS NOT NULL AS paused, c.state, coalesce(c.total, 0)::bigint AS total, c.oldest
             FROM ${within(config, "queue")} q
             LEFT JOIN (
-                SELECT name, state, count(*) AS total, (extract(epoch from min(created_on)) * 1000)::bigint AS oldest
+                SELECT name, state, count(*) AS total, (extract(epoch from min(ready_on)) * 1000)::bigint AS oldest
                 FROM (
-                    SELECT j.name, j.created_on,
+                    SELECT j.name, greatest(j.created_on, j.start_after) AS ready_on,
                         CASE WHEN j.state = 'retry' THEN 'retrying'
                              WHEN j.state <> 'created' THEN j.state::text
                              WHEN coalesce((CASE WHEN j.state = 'created' THEN to_jsonb(j)->>'blocked' END)::boolean, false) THEN 'blocked'
@@ -262,7 +262,8 @@ struct EventRow { queue: str, id: str, state: str, at: i64, run_ms: Option<i64>,
 
 pub fn events(config: Config, cursor: str) -> drainboard.Events needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
     let target = pool(config)?
-    let from = if cursor.is_empty() { std.time.wall_ns() / 1000 - 86_400_000_000 } else { std.num.parse_i64(cursor) ?? 0 }
+    let place = cursor.split(" ")[0].clone()
+    let from = if place.is_empty() { std.time.wall_ns() / 1000 - 86_400_000_000 } else { std.num.parse_i64(place) ?? 0 }
     let rows = try {
         provide { sql.pg.Open(target) } {
             sql"""
@@ -280,23 +281,45 @@ pub fn events(config: Config, cursor: str) -> drainboard.Events needs { drainboa
         }
     } catch { e => fail broken(e) }
     let last = from
-    let out: Vec<drainboard.Event> = []
+    let out = if cursor.ends_with(" kept") { [] } else { kept(target, config, from)? }
     for r in rows {
         last = std.num.max(last, r.at)
-        let output = r.output ?? ""
-        out.push(drainboard.Event {
-            queue: r.queue.clone(),
-            kind: if r.state == "failed" { .Failed } else { .Completed },
-            at: r.at / 1000,
-            job_id: r.id.clone(),
-            name: r.queue.clone(),
-            run_ms: r.run_ms,
-            wait_ms: r.wait_ms,
-            message: text_field(output, "message"),
-            stack: text_field(output, "stack"),
-        })
+        out.push(event(r, if r.state == "failed" { .Failed } else { .Completed }))
     }
-    drainboard.Events { events: out, cursor: "$last" }
+    drainboard.Events { events: out, cursor: "$last kept" }
+}
+
+fn event(r: EventRow, kind: drainboard.EventKind) -> drainboard.Event {
+    let output = r.output ?? ""
+    drainboard.Event {
+        queue: r.queue.clone(),
+        kind: kind,
+        at: r.at / 1000,
+        job_id: r.id.clone(),
+        name: r.queue.clone(),
+        run_ms: r.run_ms,
+        wait_ms: r.wait_ms,
+        message: text_field(output, "message"),
+        stack: text_field(output, "stack"),
+    }
+}
+
+fn kept(target: sql.pg.PoolConfig, config: Config, before: i64) -> Vec<drainboard.Event> needs { drainboard.Wire, tls.Tls, crypto.Crypto } fails { drainboard.Fault } {
+    let rows = try {
+        provide { sql.pg.Open(target) } {
+            sql"""
+            SELECT queue, id, state, at, run_ms, wait_ms, output FROM (
+                SELECT j.name AS queue, j.id::text AS id, j.state::text AS state,
+                    (extract(epoch from j.completed_on) * 1000000)::bigint AS at,
+                    NULL::bigint AS run_ms, NULL::bigint AS wait_ms, j.output::text AS output,
+                    row_number() OVER (PARTITION BY j.name ORDER BY j.completed_on DESC) AS place
+                FROM ${within(config, "job")} j
+                WHERE j.state = 'failed' AND j.completed_on <= to_timestamp($before::double precision / 1000000) AND NOT starts_with(j.name, '__pgboss__')
+            ) f WHERE place <= 200
+            """.query_as<EventRow>()?
+        }
+    } catch { e => fail broken(e) }
+    [event(r, .Kept) for r in rows]
 }
 
 fn change(config: Config, a: drainboard.Action, one: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } {

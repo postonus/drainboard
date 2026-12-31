@@ -20,7 +20,7 @@ npx drainboard --source shop=bullmq+redis://127.0.0.1:6379
 - **Failures grouped by cause**, with stack traces and one-click retry.
 - **Edit and retry** a job with a bad payload.
 - **30 days of history** in one SQLite file: throughput, run time, wait time.
-- **Made for agents too:** an MCP server, a JSON command line and an OpenAPI contract.
+- **Made for agents too:** an MCP server that says what is wrong, why, and what is safe to fix, a JSON command line and an OpenAPI contract.
 - **Sign-in, roles, API tokens and an audit log**, all free and open source.
 - **One 11 MB binary** built in [Blood](https://github.com/anomalyco/blood).
 

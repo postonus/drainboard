@@ -7,11 +7,11 @@ import { Lane, LaneLegend } from '@/components/lane'
 import { CHART_VIEWS, MetricsPanel, Picker, rangeOptions } from '@/components/metrics-panel'
 import { Empty, Loaded, Loading, Page, Panel, Section } from '@/components/page'
 import { rowLink } from '@/components/row-link'
-import { attentionReason } from '@/features/attention'
 import { ErrorTable } from '@/features/error-table'
 import {
   errorsQuery,
   metricsQuery,
+  problemsQuery,
   queuesQuery,
   RANGES,
   sourcesQuery,
@@ -118,6 +118,7 @@ function Overview() {
   const sources = useQuery(sourcesQuery)
   const metrics = useQuery(metricsQuery(range))
   const queues = useQuery(queuesQuery)
+  const problems = useQuery(problemsQuery)
   const errors = useQuery(errorsQuery({ status: 'open' }))
 
   return (
@@ -192,38 +193,33 @@ function Overview() {
           </Section>
           <Section title="Queues needing attention">
             <Panel>
-              <Loaded query={queues} rows={4}>
-                {(list) => {
-                  const flagged = list
-                    .flatMap((queue) => {
-                      const reason = attentionReason(queue)
-                      return reason ? [{ queue, reason }] : []
-                    })
-                    .sort((a, b) => b.reason.rank - a.reason.rank)
-                  if (flagged.length === 0) return <Empty title="Every queue is keeping up" />
+              <Loaded query={problems} rows={4}>
+                {(report) => {
+                  const found = report.problems.filter((problem) => problem.queue !== '')
+                  if (found.length === 0) return <Empty title="Every queue is keeping up" />
                   return (
                     <ul className="divide-y">
-                      {flagged.slice(0, SHOWN).map(({ queue, reason }) => (
+                      {found.slice(0, SHOWN).map((problem) => (
                         <li
-                          key={`${queue.source}/${queue.name}`}
-                          className="hover:bg-muted/50 relative flex flex-col gap-2 px-4 py-3"
+                          key={`${problem.source}/${problem.queue}/${problem.kind}/${problem.evidence.errorId}`}
+                          className="hover:bg-muted/50 relative flex flex-col gap-1 px-4 py-3"
                         >
-                          <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-                            <Link
-                              to="/queues/$source/$queue"
-                              params={{ source: queue.source, queue: queue.name }}
-                              className={rowLink}
-                            >
-                              {queue.name}
-                            </Link>
-                            <span className="text-destructive text-[0.8125rem]">{reason.text}</span>
-                          </div>
-                          <Lane counts={queue.counts} />
+                          <Link
+                            to="/queues/$source/$queue"
+                            params={{ source: problem.source, queue: problem.queue }}
+                            className={rowLink}
+                          >
+                            {problem.queue}
+                          </Link>
+                          <span className="text-destructive text-[0.8125rem] break-words">
+                            {problem.cause}
+                          </span>
+                          <span className="text-muted-foreground text-[0.8125rem]">{problem.advice}</span>
                         </li>
                       ))}
-                      {flagged.length > SHOWN && (
+                      {found.length > SHOWN && (
                         <li className="text-muted-foreground px-4 py-2 text-xs">
-                          {plural(flagged.length - SHOWN, 'more queue')} on the queues page
+                          {plural(found.length - SHOWN, 'more problem')}
                         </li>
                       )}
                     </ul>

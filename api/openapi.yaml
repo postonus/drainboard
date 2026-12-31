@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Drainboard API
-  version: 0.2.0
+  version: 0.3.0
   license: { name: Apache-2.0, identifier: Apache-2.0 }
   description: >-
     One API for every job queue. The dashboard, the CLI and the MCP server all use it.
@@ -51,6 +51,15 @@ paths:
       summary: List connected queue systems
       responses:
         '200': { description: Sources, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Source' } } } } }
+        default: { $ref: '#/components/responses/Problem' }
+  /problems:
+    get:
+      tags: [Queues]
+      operationId: diagnose
+      summary: List what is wrong, why, and what to do about it
+      parameters: [{ name: sample, in: query, description: Also read a few job ids for each problem, schema: { type: boolean, default: false } }]
+      responses:
+        '200': { description: Problems with the worst first, content: { application/json: { schema: { $ref: '#/components/schemas/Diagnosis' } } } }
         default: { $ref: '#/components/responses/Problem' }
   /queues:
     get:
@@ -156,7 +165,7 @@ paths:
         '200': { description: Error group, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorDetail' } } } }
         default: { $ref: '#/components/responses/Problem' }
   /errors/{id}/retry:
-    parameters: [{ $ref: '#/components/parameters/Id' }]
+    parameters: [{ $ref: '#/components/parameters/Id' }, { name: dryRun, in: query, schema: { type: boolean, default: false } }]
     post:
       tags: [Errors]
       operationId: retryError
@@ -255,7 +264,7 @@ components:
       properties:
         code: { type: string, enum: [invalid, unauthenticated, forbidden, read_only, not_found, conflict, unsupported, unreachable, rate_limited, internal] }
         message: { type: string }
-    Role: { type: string, enum: [viewer, operator, admin], description: 'Viewers read. Operators also run actions and triage errors. Admins also manage access' }
+    Role: { type: string, enum: [viewer, operator, admin], description: 'Viewers read. Operators also run actions and triage errors. An API token cannot delete, whatever its role. Admins also manage access' }
     State: { type: string, enum: [waiting, active, delayed, retrying, blocked, completed, failed, cancelled] }
     ActionType: { type: string, enum: [retry, promote, cancel, remove, edit, enqueue, pause, resume, retry_all, clean, remove_schedule] }
     ErrorStatus: { type: string, enum: [open, resolved, ignored] }
@@ -291,7 +300,7 @@ components:
       properties: { waiting: { type: integer }, active: { type: integer }, delayed: { type: integer }, retrying: { type: integer }, blocked: { type: integer }, completed: { type: integer }, failed: { type: integer }, cancelled: { type: integer } }
     Queue:
       type: object
-      required: [source, name, paused, counts, oldestWaiting, workers, recent]
+      required: [source, name, paused, counts, oldestWaiting, workers, oldestDue, lastActivity, recent]
       properties:
         source: { type: string }
         name: { type: string }
@@ -299,6 +308,8 @@ components:
         counts: { $ref: '#/components/schemas/Counts' }
         oldestWaiting: { anyOf: [{ $ref: '#/components/schemas/Time' }, { type: 'null' }] }
         workers: { type: [integer, 'null'], description: 'Workers connected now. Null when the source cannot tell' }
+        oldestDue: { anyOf: [{ $ref: '#/components/schemas/Time' }, { type: 'null' }], description: When the next delayed job is due. A time in the past means it is overdue }
+        lastActivity: { anyOf: [{ $ref: '#/components/schemas/Time' }, { type: 'null' }], description: When anything last happened in this queue. Null when the source cannot tell }
         recent:
           type: object
           description: The last hour
@@ -308,6 +319,42 @@ components:
             failed: { type: integer }
             runP95: { type: [integer, 'null'], description: Milliseconds }
             spark: { type: array, items: { type: integer }, description: Finished jobs in each of the last 12 five-minute steps }
+    Diagnosis:
+      type: object
+      required: [checked, problems]
+      properties:
+        checked: { type: integer, description: Queues looked at }
+        problems: { type: array, items: { $ref: '#/components/schemas/Finding' } }
+    Finding:
+      type: object
+      required: [kind, source, queue, cause, evidence, jobs, advice, fix, action]
+      properties:
+        kind: { type: string, enum: [source_down, starting, no_worker, paused, overdue, stuck, repeated_error, failing, abandoned] }
+        source: { type: string }
+        queue: { type: string, description: Empty when the whole source is down }
+        cause: { type: string }
+        evidence:
+          type: object
+          required: [waiting, delayed, failed, workers, oldestWaiting, oldestDue, lastActivity, errorId, failures, firstFailure, lastFailure]
+          properties:
+            waiting: { type: integer }
+            delayed: { type: integer }
+            failed: { type: integer }
+            workers: { type: [integer, 'null'] }
+            oldestWaiting: { type: [integer, 'null'] }
+            oldestDue: { type: [integer, 'null'] }
+            lastActivity: { type: [integer, 'null'] }
+            errorId: { type: [integer, 'null'] }
+            failures: { type: integer }
+            firstFailure: { type: [integer, 'null'] }
+            lastFailure: { type: [integer, 'null'] }
+        jobs: { type: array, items: { type: string }, description: Up to five job ids to look at }
+        advice: { type: string }
+        fix: { type: string, enum: [safe, person, code], description: 'safe: run the action now. person: somebody has to decide or act. code: change the code first' }
+        action:
+          anyOf:
+            - { type: object, required: [type, queue, ids], properties: { type: { $ref: '#/components/schemas/ActionType' }, queue: { type: string }, ids: { type: array, items: { type: string } } } }
+            - { type: 'null' }
     Ref: { type: object, required: [queue, id, state, name], properties: { queue: { type: string }, id: { type: string }, state: { type: string }, name: { type: string } } }
     Failure: { type: object, required: [at, attempt, message, stack], properties: { at: { type: [integer, 'null'] }, attempt: { type: integer }, message: { type: string }, stack: { type: string } } }
     Job:
@@ -357,13 +404,17 @@ components:
         delayMs: { type: integer, minimum: 0 }
         priority: { type: integer, minimum: 0 }
         attempts: { type: integer, minimum: 0, maximum: 1000 }
+        dryRun: { type: boolean, description: Change nothing and say what would change }
     ActionResult:
       type: object
-      required: [affected, ids, errors]
+      required: [affected, ids, errors, dryRun, sample, warnings]
       properties:
         affected: { type: integer }
         ids: { type: array, items: { type: string }, description: Jobs created by enqueue }
         errors: { type: array, items: { type: object, required: [id, message], properties: { id: { type: string }, message: { type: string } } } }
+        dryRun: { type: boolean }
+        sample: { type: array, items: { type: string }, description: In a dry run, up to five jobs that would change }
+        warnings: { type: array, items: { type: string }, description: In a dry run, reasons to stop }
     Metrics:
       type: object
       required: [stepMs, points, totals]

@@ -6,6 +6,8 @@ A dashboard for job queues. The server is Blood, the dashboard is React, and `ap
 
 - `src/source.blood`: sends each call to the right queue system. `bullmq`, `pgboss`, `remote` (the HTTP protocol) and `demo` each implement `info`, `discover`, `snapshot`, `jobs`, `job`, `events`, `schedules` and `act`.
 - `src/live.blood`: the collector that polls sources. `src/store.blood`: history, errors, accounts.
+- `src/diagnose.blood`: the rules for what counts as a problem. The dashboard, the API and MCP all read its answer.
+- `skills/drainboard/`: teaches an agent to find and fix queue problems with a token.
 - `src/api.blood`: HTTP API. `src/agent.blood`: MCP. Both use the same functions, so roles and redaction hold in both.
 - `src/gen/`: written by `tools/embed-*.mjs`. Do not edit.
 - `web/`: the dashboard. `docs/`: the website. `tests/`: end-to-end tests against real workers.
@@ -22,13 +24,10 @@ A dashboard for job queues. The server is Blood, the dashboard is React, and `ap
 ## Check your work
 
 ```sh
-tools/build.sh
-(cd web && pnpm check)
-(cd tests && pnpm test)
-(cd docs && pnpm types:check && pnpm build)
+tools/check.sh
 ```
 
-The tests need Redis on `TEST_REDIS_URL` and Postgres on `TEST_POSTGRES_URL`. They create and delete their own queues; never point them at real data.
+It builds, then runs the dashboard, end-to-end and docs checks at the same time, and ends with `check: PASS` or the log of what failed. If you have not set `TEST_REDIS_URL` and `TEST_POSTGRES_URL`, it starts its own Redis and Postgres and stops them after. The tests create and delete their own queues; never point them at real data.
 
 ## Docs site
 

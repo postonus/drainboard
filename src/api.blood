@@ -28,6 +28,7 @@ pub const TOKEN_ADD: u32 = 22
 pub const TOKEN_DROP: u32 = 23
 pub const AUDIT: u32 = 24
 pub const MCP: u32 = 25
+pub const PROBLEMS: u32 = 26
 
 pub struct Settings { pub sources: Vec<drainboard.Source>, pub allow_actions: bool, pub demo: bool, pub redact: Vec<str>, pub version: str, pub database: str }
 
@@ -39,6 +40,7 @@ pub fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/v1/setup", SETUP, w)?
     b.add(.Post, "/api/v1/login", LOGIN, w)?
     b.add(.Post, "/api/v1/logout", LOGOUT, w)?
+    b.add(.Get, "/api/v1/problems", PROBLEMS, w)?
     b.add(.Get, "/api/v1/sources", SOURCES, w)?
     b.add(.Get, "/api/v1/queues", QUEUES, w)?
     b.add(.Get, "/api/v1/queues/{source}/{queue}/jobs", JOBS, w)?
@@ -135,7 +137,7 @@ pub struct SourceView {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-pub struct QueueView { source: str, name: str, paused: bool, counts: drainboard.Counts, oldest_waiting: Option<i64>, workers: Option<i64>, recent: drainboard.store.Recent }
+pub struct QueueView { source: str, name: str, paused: bool, counts: drainboard.Counts, oldest_waiting: Option<i64>, workers: Option<i64>, oldest_due: Option<i64>, last_activity: Option<i64>, recent: drainboard.store.Recent }
 
 @derive(std.Json)
 pub struct Match { source: str, job: drainboard.Job }
@@ -261,7 +263,7 @@ pub fn queues(source: str) -> Vec<QueueView> needs { drainboard.Live } {
         if !source.is_empty() && v.name != source { continue }
         for q in v.queues {
             let recent = v.recent.lookup(q.name) ?? drainboard.store.Recent { spark: [0 for _ in 0..12] }
-            out.push(QueueView { source: v.name.clone(), name: q.name.clone(), paused: q.paused, counts: q.counts, oldest_waiting: q.oldest_waiting, workers: q.workers, recent: recent })
+            out.push(QueueView { source: v.name.clone(), name: q.name.clone(), paused: q.paused, counts: q.counts, oldest_waiting: q.oldest_waiting, workers: q.workers, oldest_due: q.oldest_due, last_activity: q.last_activity, recent: recent })
         }
     }
     out
@@ -309,7 +311,104 @@ pub fn schedules(settings: Settings) -> Vec<drainboard.Schedule> needs { drainbo
 
 fn verb(kind: drainboard.ActionType) -> str { std.json.encode(kind).replace("\"", "") }
 
-pub fn act(settings: Settings, who: Person, source: str, asked: drainboard.Action) -> drainboard.ActionResult needs { Needs } fails { drainboard.Fault } {
+fn deletes(kind: drainboard.ActionType) -> bool { kind is .Remove | .Clean | .RemoveSchedule }
+
+fn queue_in(view: drainboard.View, name: str) -> drainboard.QueueNow fails { drainboard.Fault } {
+    for q in view.queues { if q.name == name { return q.clone() } }
+    fail drainboard.fault(.NotFound, "There is no queue named $name")
+}
+
+pub fn diagnose(settings: Settings, sample: bool) -> drainboard.diagnose.Report needs { drainboard.Reach, drainboard.Live, sql.Db } fails { drainboard.Fault } {
+    let now = drainboard.now_ms()
+    let found: Vec<drainboard.diagnose.Problem> = []
+    let checked: i64 = 0
+    let open = drainboard.store.groups("open", "", "", "", now) catch { e => fail broken(e) }
+    for v in drainboard.Live.views() {
+        if !v.error.is_empty() {
+            found.push(if v.error == drainboard.CONNECTING { drainboard.diagnose.starting(v.name) } else { drainboard.diagnose.down(v.name, v.error) })
+            continue
+        }
+        checked += v.queues.len().to_i64()
+        for q in v.queues {
+            let before = found.len()
+            if drainboard.diagnose.queue(v.name, q, now) is .Some(p) {
+                let one = p.clone()
+                if sample { one.jobs = sampled(settings, v.name, q.name, if p.kind is .Abandoned && q.counts.failed > 0 { .Failed } else if q.counts.waiting > 0 { .Waiting } else if q.counts.delayed > 0 { .Delayed } else { .Failed }) }
+                found.push(one)
+            }
+            for g in open {
+                if g.source != v.name || g.queue != q.name || !drainboard.diagnose.repeated(g, q, now) { continue }
+                let since = drainboard.store.completed_since(g.source, g.queue, g.last_at) catch { e => fail broken(e) }
+                found.push(drainboard.diagnose.failing(error_detail(g.id)?, q, since, now))
+            }
+            if found.len() == before && v.recent.lookup(q.name) is .Some(r) && drainboard.diagnose.rate(v.name, q, r) is .Some(p) { found.push(p) }
+        }
+    }
+    drainboard.diagnose.Report { checked: checked, problems: drainboard.diagnose.sorted(found) }
+}
+
+fn first_jobs(settings: Settings, source: str, queue: str, state: drainboard.State) -> drainboard.JobPage needs { drainboard.Reach } fails { drainboard.Fault } {
+    settings.sources[source_named(settings, source)?].jobs(drainboard.JobQuery { queue: queue.clone(), state: state, search: "", offset: 0, limit: 5 })?
+}
+
+fn sampled(settings: Settings, source: str, queue: str, state: drainboard.State) -> Vec<str> needs { drainboard.Reach } {
+    let page = first_jobs(settings, source, queue, state) catch { _ => return [] }
+    [j.id.clone() for j in page.jobs]
+}
+
+fn would(kind: drainboard.ActionType, state: drainboard.State) -> bool {
+    match kind {
+        .Retry => state is .Failed
+        .Promote => state is .Delayed | .Retrying
+        .Cancel => !(state is .Completed | .Failed | .Cancelled)
+        _ => !(state is .Active)
+    }
+}
+
+fn rehearse(settings: Settings, at: u64, a: drainboard.Action) -> drainboard.ActionResult needs { drainboard.Reach, drainboard.Live } fails { drainboard.Fault } {
+    let source = settings.sources[at].name.clone()
+    let view = drainboard.Live.view(source) ?? fail drainboard.fault(.NotFound, "There is no source named $source")
+    let q = queue_in(view, a.queue)?
+    if !view.info.actions.contains(a.kind) { fail drainboard.fault(.Unsupported, "This source cannot ${verb(a.kind)}") }
+    let out = drainboard.ActionResult { dry_run: true }
+    if q.workers is .Some(0) && a.kind is .Retry | .RetryAll | .Promote | .Enqueue | .Resume {
+        out.warnings.push("No worker is connected to this queue, so nothing would run these jobs")
+    }
+    if deletes(a.kind) { out.warnings.push("This deletes for good. An API token is refused; a signed-in person has to do it") }
+    match a.kind {
+        .Pause => out.affected = if q.paused { 0 } else { 1 }
+        .Resume => out.affected = if q.paused { 1 } else { 0 }
+        .Enqueue => out.affected = 1
+        .RetryAll | .Clean => {
+            let page = first_jobs(settings, source, a.queue, if a.kind is .RetryAll { .Failed } else { a.state ?? .Completed })?
+            out.affected = page.total
+            out.sample = [j.id.clone() for j in page.jobs]
+        }
+        .RemoveSchedule => {
+            let known = [s.id.clone() for s in settings.sources[at].schedules([a.queue.clone()])? if s.queue == a.queue]
+            for id in a.ids {
+                if known.contains(id) { out.affected += 1 } else { out.errors.push(drainboard.ActionError { id: id.clone(), message: "Schedule $id no longer exists" }) }
+            }
+        }
+        _ => {
+            if a.ids.len() > 200 { fail drainboard.fault(.Invalid, "Send at most 200 ids in a dry run") }
+            for id in a.ids {
+                match try settings.sources[at].job(a.queue, id) {
+                    .Ok(j) => if would(a.kind, j.state) {
+                        out.affected += 1
+                        if out.sample.len() < 5 { out.sample.push(id.clone()) }
+                    } else {
+                        out.errors.push(drainboard.ActionError { id: id.clone(), message: "Job $id is ${std.json.encode(j.state).replace("\"", "")}, so this would be refused" })
+                    }
+                    .Err(f) => out.errors.push(drainboard.ActionError { id: id.clone(), message: f.message.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn act(settings: Settings, who: Person, source: str, asked: drainboard.Action, by_token: bool) -> drainboard.ActionResult needs { Needs } fails { drainboard.Fault } {
     if who.role.rank() < Role.Operator.rank() { fail drainboard.fault(.Forbidden, "This needs the operator role") }
     if !settings.allow_actions { fail drainboard.fault(.ReadOnly, "Drainboard is read-only. Start it with --allow-actions to change jobs") }
     let at = source_named(settings, source)?
@@ -331,6 +430,8 @@ pub fn act(settings: Settings, who: Person, source: str, asked: drainboard.Actio
         if a.ids.len() != 1 { fail drainboard.fault(.Invalid, "Edit one job at a time") }
         a.data = drainboard.redact.restore(a.data, settings.sources[at].job(a.queue, a.ids[0])?.data, settings.redact)?
     }
+    if a.dry_run { return rehearse(settings, at, a)? }
+    if by_token && deletes(a.kind) { fail drainboard.fault(.Forbidden, "Deleting needs a person. Send dryRun to see what would go, then ask someone to do it on the ${a.queue} page") }
     let result = settings.sources[at].act(a) catch { f => {
         drainboard.store.note(who.name, verb(a.kind), "$source/${a.queue}", "Stopped early: ${f.message}", drainboard.now_ms()) catch { e => fail broken(e) }
         refresh(settings, at)
@@ -424,10 +525,10 @@ pub fn set_error(id: i64, who: Person, status: str) -> drainboard.store.GroupDet
     error_detail(id)?
 }
 
-pub fn retry_error(settings: Settings, who: Person, id: i64) -> drainboard.ActionResult needs { Needs } fails { drainboard.Fault } {
+pub fn retry_error(settings: Settings, who: Person, id: i64, dry_run: bool) -> drainboard.ActionResult needs { Needs } fails { drainboard.Fault } {
     let found = error_detail(id)?
     if found.jobs.is_empty() { fail drainboard.fault(.NotFound, "No failed jobs are kept for this error") }
-    act(settings, who, found.group.source, drainboard.Action { kind: .Retry, queue: found.group.queue.clone(), ids: [j.id.clone() for j in found.jobs] })?
+    act(settings, who, found.group.source, drainboard.Action { kind: .Retry, queue: found.group.queue.clone(), ids: [j.id.clone() for j in found.jobs], dry_run: dry_run }, false)?
 }
 
 pub fn metrics(settings: Settings, source: str, queue: str, range: str) -> drainboard.store.Metrics needs { sql.Db, std.sys.Clock } fails { drainboard.Fault } {
@@ -504,9 +605,9 @@ fn answer(settings: Settings, route: u32, req: http.Request) -> http.Response ne
             http.Response.no_content().with_header("Set-Cookie", session_cookie(req, "", "0"))
         }
         USERS | USER_ADD | USER_SET | USER_DROP | TOKENS | TOKEN_ADD | TOKEN_DROP | AUDIT => access(settings, route, req)?
-        ACT => http.Response.json(200, act(settings, require(settings, req, .Operator)?, part(req, 0), body<drainboard.Action>(req)?)?)
+        ACT => http.Response.json(200, act(settings, require(settings, req, .Operator)?, part(req, 0), body<drainboard.Action>(req)?, req.bearer() is .Some)?)
         ERROR_SET => http.Response.json(200, set_error(number(part(req, 0), 0), require(settings, req, .Operator)?, body<NewStatus>(req)?.status)?)
-        ERROR_RETRY => http.Response.json(200, retry_error(settings, require(settings, req, .Operator)?, number(part(req, 0), 0))?)
+        ERROR_RETRY => http.Response.json(200, retry_error(settings, require(settings, req, .Operator)?, number(part(req, 0), 0), query(req, "dryRun") == "true")?)
         MCP => {
             if req.bearer() is .None && !settings.demo { return problem(drainboard.fault(.Unauthenticated, "Send an API token as Authorization: Bearer")).with_header("WWW-Authenticate", "Bearer") }
             drainboard.agent.converse(settings, require(settings, req, .Viewer)?, req)?
@@ -514,6 +615,7 @@ fn answer(settings: Settings, route: u32, req: http.Request) -> http.Response ne
         _ => {
             let _ = require(settings, req, .Viewer)?
             match route {
+                PROBLEMS => http.Response.json(200, diagnose(settings, query(req, "sample") == "true")?)
                 SOURCES => http.Response.json(200, sources())
                 QUEUES => http.Response.json(200, queues(query(req, "source")))
                 JOBS => http.Response.json(200, jobs(settings, part(req, 0), job_query(part(req, 1), query(req, "state"), query(req, "search"), query(req, "offset"), query(req, "limit"))?)?)

@@ -82,7 +82,8 @@ test('an operator signs in, finds a failed job, fixes its payload and retries it
   expect(await screen.findByRole('link', { name: /^Failed 183/ })).toBeVisible()
 
   await user.click(screen.getAllByRole('link', { name: 'Overview' })[0]!)
-  expect(await screen.findByText('No workers connected, 88 waiting')).toBeVisible()
+  expect(await screen.findByText('Jobs are ready to run, but no worker is connected.')).toBeVisible()
+  expect(screen.getByText('Start or redeploy the worker for this queue.')).toBeVisible()
 })
 
 test('selected jobs are removed only after the warning is accepted', async () => {

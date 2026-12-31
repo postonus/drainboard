@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import Ajv from 'ajv/dist/2020.js'
 import { parse } from 'yaml'
 
@@ -54,7 +56,7 @@ export const start = async (t, args, env = {}) => {
   const ended = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
   t.after(async () => {
     child.kill('SIGTERM')
-    const code = await Promise.race([ended, sleep(8000).then(() => 'still running')])
+    const code = await Promise.race([ended, sleep(8000, 'still running', { ref: false })])
     if (code === 'still running') child.kill('SIGKILL')
     rmSync(folder, { recursive: true, force: true })
     assert.equal(code, 0, `Drainboard did not stop cleanly: ${code}\n${log}`)
@@ -99,5 +101,18 @@ export const as = (server, token) => {
     act: (source, action) => ok('POST', `/actions/${source}`, action),
     patch: (path, body) => ok('PATCH', path, body),
     post: (path, body) => ok('POST', path, body),
+  }
+}
+
+export const asPerson = (server) =>
+  as({ call: (method, path, asked) => server.call(method, path, { ...asked, cookie: server.cookie }) })
+
+export const connect = async (t, origin, headers = {}) => {
+  const client = new Client({ name: 'test', version: '1' })
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), { requestInit: { headers } }))
+  t.after(() => client.close())
+  return async (name, args = {}) => {
+    const answer = await client.callTool({ name, arguments: args })
+    return answer.isError ? { failed: answer.content[0].text } : JSON.parse(answer.content[0].text)
   }
 }

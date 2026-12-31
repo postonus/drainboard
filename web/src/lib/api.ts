@@ -13,6 +13,7 @@ export type Role = Schemas['Role']
 export type Me = Schemas['Me']
 export type Source = Schemas['Source']
 export type Queue = Schemas['Queue']
+export type Diagnosis = Schemas['Diagnosis']
 export type Counts = Schemas['Counts']
 export type Job = Schemas['Job']
 export type JobPage = Schemas['JobPage']
@@ -91,6 +92,12 @@ export const sourcesQuery = queryOptions({
 export const queuesQuery = queryOptions({
   queryKey: ['queues'],
   queryFn: ({ signal }) => unwrap(api.GET('/queues', { signal })),
+  refetchInterval: LIVE,
+})
+
+export const problemsQuery = queryOptions({
+  queryKey: ['problems'],
+  queryFn: ({ signal }) => unwrap(api.GET('/problems', { signal })),
   refetchInterval: LIVE,
 })
 

@@ -3,7 +3,7 @@ import test from 'node:test'
 import * as five from 'bullmq5'
 import * as six from 'bullmq6'
 import { Redis } from 'ioredis'
-import { as, REDIS, startWithAdmin, until } from './server.mjs'
+import { as, asPerson, REDIS, startWithAdmin, until } from './server.mjs'
 
 for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
   test(`${label}: an operator finds, fixes and controls real jobs`, async (t) => {
@@ -38,6 +38,7 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
 
     const server = await startWithAdmin(t, ['--source', `main=bullmq+${REDIS}?prefix=${prefix}`, '--allow-actions'])
     const api = as(server, server.operator)
+    const person = asPerson(server)
     const counts = async () => (await api.get('/queues')).find((q) => q.name === 'mail')?.counts
     await until('six failures', async () => (await counts())?.failed === 6)
     assert.equal((await api.get('/queues')).find((q) => q.name === 'mail').workers, 1)
@@ -92,7 +93,7 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
     const flow = new bull.FlowProducer({ connection, prefix })
     const family = await flow.add({ name: 'parent', queueName: 'mail', children: [{ name: 'child', queueName: 'other' }] })
     const other = new bull.Queue('other', { connection, prefix })
-    const removed = await api.act('main', { type: 'remove', queue: 'mail', ids: [family.job.id, held.id, buried.id, 'meta', 'repeat:nightly'] })
+    const removed = await person.act('main', { type: 'remove', queue: 'mail', ids: [family.job.id, held.id, buried.id, 'meta', 'repeat:nightly'] })
     assert.deepEqual([removed.affected, removed.errors.map((error) => error.id)], [3, ['meta', 'repeat:nightly']])
     assert.equal(await other.getWaitingCount(), 1)
     await flow.close()
@@ -109,7 +110,7 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
     const urgent = await api.act('main', { type: 'enqueue', queue: 'mail', name: 'urgent', data: { from: 'board' }, priority: 3 })
     const soon = await api.act('main', { type: 'enqueue', queue: 'mail', name: 'soon', data: {}, delayMs: 700 })
     const dropped = await api.act('main', { type: 'enqueue', queue: 'mail', name: 'dropped', data: {} })
-    await api.act('main', { type: 'remove', queue: 'mail', ids: dropped.ids })
+    await person.act('main', { type: 'remove', queue: 'mail', ids: dropped.ids })
     const waiting = await api.get('/queues/main/mail/jobs?state=waiting')
     assert.deepEqual(waiting.jobs.map((job) => job.name).filter((name) => name !== 'soon').sort(), ['plain', 'urgent'])
     await api.act('main', { type: 'resume', queue: 'mail' })
@@ -121,10 +122,10 @@ for (const [label, bull] of [['BullMQ 5', five], ['BullMQ 6', six]]) {
     assert.equal((await api.get(`/search?id=${plain.ids[0]}`))[0].job.name, 'plain')
 
     assert.equal((await api.get('/schedules'))[0].pattern, '0 3 * * *')
-    await api.act('main', { type: 'remove_schedule', queue: 'mail', ids: ['nightly'] })
+    await person.act('main', { type: 'remove_schedule', queue: 'mail', ids: ['nightly'] })
     assert.deepEqual(await api.get('/schedules'), [])
 
-    const cleaned = await api.act('main', { type: 'clean', queue: 'mail', state: 'completed' })
+    const cleaned = await person.act('main', { type: 'clean', queue: 'mail', state: 'completed' })
     assert.ok(cleaned.affected >= 10, `cleaned ${cleaned.affected}`)
     assert.equal(await queue.getCompletedCount(), 0)
 

@@ -1,6 +1,6 @@
 ---
 title: Agents and scripts
-description: Let an agent find a failing job, read the stack trace and retry it.
+description: Let an agent find what is wrong, say why, and fix what is safe.
 ---
 
 ## MCP
@@ -12,18 +12,45 @@ claude mcp add --transport http drainboard http://127.0.0.1:7777/mcp \
   --header "Authorization: Bearer drain_..."
 ```
 
-Then ask something like "what is failing in the shop queues, and why?"
+Then ask something like "what is wrong with my queues, and why?" To teach the agent the whole routine, add the skill:
+
+```sh
+npx skills add postonus/drainboard
+```
 
 The agent can only do what its token's role allows. Give it a viewer token to look, or an operator token to fix. A read-only server does not offer the tools that change jobs at all.
 
 | Tool | Does |
 | --- | --- |
+| `diagnose` | Lists every problem with its cause, evidence, sample jobs and what to do |
 | `list_sources`, `list_queues` | Shows what is connected and how it is doing |
 | `list_errors`, `get_error` | Finds failures by cause, with stack traces |
 | `list_jobs`, `get_job`, `find_job` | Reads jobs |
 | `get_metrics`, `list_schedules` | Reads history and schedules |
 | `run_action`, `retry_error` | Changes jobs and queues |
 | `set_error_status` | Resolves, ignores or reopens an error |
+
+## What diagnose finds
+
+| Kind | Means | Who fixes it |
+| --- | --- | --- |
+| `source_down` | Drainboard cannot read the queue system | A person |
+| `starting` | Drainboard has just started and has not read the queues yet | Nobody. Ask again in a minute |
+| `no_worker` | Jobs are ready, but no worker is connected | A person |
+| `paused` | The queue is paused with jobs waiting | A person |
+| `overdue` | A delayed job is more than 5 minutes late | A person |
+| `stuck` | The oldest job has waited more than 5 minutes | A person |
+| `repeated_error` | The same error three times or more | Code. Safe to retry when it was an outage, such as a timeout, that has stopped for 15 minutes and jobs finish again |
+| `failing` | 5% or more of the jobs in the last hour failed, for mixed reasons | Code |
+| `abandoned` | No worker, and nothing has happened for 7 days | A person |
+
+Only a problem marked `safe` comes with an action to run now. A paused queue also comes with its `resume` action, for after somebody agrees.
+
+## Try it first
+
+Send `dryRun: true` with any action. Nothing changes, and the answer says how many jobs would, with a few ids and any warnings, such as a queue with no worker. A viewer token cannot run actions, dry or not.
+
+A token can never delete. `remove`, `clean` and `remove_schedule` only work as a dry run, and a signed-in person does the rest on the board.
 
 ## Command line
 
@@ -33,6 +60,7 @@ The same binary talks to a running board and prints JSON:
 export DRAINBOARD_URL=http://127.0.0.1:7777
 export DRAINBOARD_TOKEN=drain_...
 
+drainboard get /problems
 drainboard get /errors
 drainboard get "/queues/shop/emails/jobs?state=failed" | jq '.jobs[].id'
 drainboard post /actions/shop '{"type":"retry_all","queue":"emails"}'

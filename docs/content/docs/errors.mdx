@@ -9,9 +9,11 @@ Drainboard puts failures together when they come from the same queue and job nam
 
 Open an error to see its stack trace, how often it happened in the last 24 hours, and the jobs it hit. **Retry** runs up to 200 of the most recent ones again.
 
+Failures from before you installed Drainboard are here too: up to 200 for each queue, as long as the queue still keeps the jobs.
+
 ## Triage
 
 - **Resolve** an error once you have shipped a fix. If it happens again, it reopens.
 - **Ignore** an error you accept. It stays out of the way until you reopen it.
 
-Errors that have not happened for 30 days are removed, except the ignored ones.
+Errors that have not happened for 30 days are removed, except the ignored ones and those whose queue still holds failed jobs.

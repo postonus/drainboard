@@ -89,6 +89,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/problems": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List what is wrong, why, and what to do about it */
+        get: operations["diagnose"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/queues": {
         parameters: {
             query?: never;
@@ -245,7 +262,9 @@ export interface paths {
     };
     "/errors/{id}/retry": {
         parameters: {
-            query?: never;
+            query?: {
+                dryRun?: boolean;
+            };
             header?: never;
             path: {
                 id: components["parameters"]["Id"];
@@ -381,7 +400,7 @@ export interface components {
             message: string;
         };
         /**
-         * @description Viewers read. Operators also run actions and triage errors. Admins also manage access
+         * @description Viewers read. Operators also run actions and triage errors. An API token cannot delete, whatever its role. Admins also manage access
          * @enum {string}
          */
         Role: "viewer" | "operator" | "admin";
@@ -448,6 +467,10 @@ export interface components {
             oldestWaiting: components["schemas"]["Time"] | null;
             /** @description Workers connected now. Null when the source cannot tell */
             workers: number | null;
+            /** @description When the next delayed job is due. A time in the past means it is overdue */
+            oldestDue: components["schemas"]["Time"] | null;
+            /** @description When anything last happened in this queue. Null when the source cannot tell */
+            lastActivity: components["schemas"]["Time"] | null;
             /** @description The last hour */
             recent: {
                 completed: number;
@@ -457,6 +480,45 @@ export interface components {
                 /** @description Finished jobs in each of the last 12 five-minute steps */
                 spark: number[];
             };
+        };
+        Diagnosis: {
+            /** @description Queues looked at */
+            checked: number;
+            problems: components["schemas"]["Finding"][];
+        };
+        Finding: {
+            /** @enum {string} */
+            kind: "source_down" | "starting" | "no_worker" | "paused" | "overdue" | "stuck" | "repeated_error" | "failing" | "abandoned";
+            source: string;
+            /** @description Empty when the whole source is down */
+            queue: string;
+            cause: string;
+            evidence: {
+                waiting: number;
+                delayed: number;
+                failed: number;
+                workers: number | null;
+                oldestWaiting: number | null;
+                oldestDue: number | null;
+                lastActivity: number | null;
+                errorId: number | null;
+                failures: number;
+                firstFailure: number | null;
+                lastFailure: number | null;
+            };
+            /** @description Up to five job ids to look at */
+            jobs: string[];
+            advice: string;
+            /**
+             * @description safe: run the action now. person: somebody has to decide or act. code: change the code first
+             * @enum {string}
+             */
+            fix: "safe" | "person" | "code";
+            action: {
+                type: components["schemas"]["ActionType"];
+                queue: string;
+                ids: string[];
+            } | null;
         };
         Ref: {
             queue: string;
@@ -521,6 +583,8 @@ export interface components {
             delayMs?: number;
             priority?: number;
             attempts?: number;
+            /** @description Change nothing and say what would change */
+            dryRun?: boolean;
         };
         ActionResult: {
             affected: number;
@@ -530,6 +594,11 @@ export interface components {
                 id: string;
                 message: string;
             }[];
+            dryRun: boolean;
+            /** @description In a dry run */
+            sample: string[];
+            /** @description In a dry run */
+            warnings: string[];
         };
         Metrics: {
             stepMs: number;
@@ -733,6 +802,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Source"][];
+                };
+            };
+            default: components["responses"]["Problem"];
+        };
+    };
+    diagnose: {
+        parameters: {
+            query?: {
+                /** @description Also read a few job ids for each problem */
+                sample?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Problems with the worst first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Diagnosis"];
                 };
             };
             default: components["responses"]["Problem"];
@@ -972,7 +1065,9 @@ export interface operations {
     };
     retryError: {
         parameters: {
-            query?: never;
+            query?: {
+                dryRun?: boolean;
+            };
             header?: never;
             path: {
                 id: components["parameters"]["Id"];

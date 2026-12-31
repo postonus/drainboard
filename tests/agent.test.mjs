@@ -2,22 +2,10 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { start, startWithAdmin, until } from './server.mjs'
+import { connect, start, startWithAdmin, until } from './server.mjs'
 
 const run = promisify(execFile)
 const binary = new URL('../drainboard', import.meta.url).pathname
-
-const connect = async (t, origin, headers = {}) => {
-  const client = new Client({ name: 'test', version: '1' })
-  await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), { requestInit: { headers } }))
-  t.after(() => client.close())
-  return async (name, args = {}) => {
-    const answer = await client.callTool({ name, arguments: args })
-    return answer.isError ? { failed: answer.content[0].text } : JSON.parse(answer.content[0].text)
-  }
-}
 
 test('an agent goes from an error to a retried job over MCP', async (t) => {
   const server = await start(t, ['--demo'])

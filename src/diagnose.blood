@@ -1,0 +1,184 @@
+namespace drainboard.diagnose
+
+const MINUTE: i64 = 60_000
+const HOUR: i64 = 3_600_000
+const ABANDONED_AFTER: i64 = 604_800_000
+const LATE_AFTER: i64 = 300_000
+const CALM_AFTER: i64 = 900_000
+const REPEATED: i64 = 3
+const FAILING_PERCENT: i64 = 5
+
+const OUTAGES: [str; 14] = ["timeout", "timed out", "etimedout", "econnreset", "econnrefused", "socket hang up", "fetch failed", "eai_again", "too many requests", "rate limit", "bad gateway", "service unavailable", "gateway time", "connection terminated"]
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind { SourceDown, Starting, NoWorker, Paused, Overdue, Stuck, RepeatedError, Failing, Abandoned }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Fix { Safe, Person, Code }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Evidence {
+    pub waiting: i64 = 0,
+    pub delayed: i64 = 0,
+    pub failed: i64 = 0,
+    pub workers: Option<i64> = .None,
+    pub oldest_waiting: Option<i64> = .None,
+    pub oldest_due: Option<i64> = .None,
+    pub last_activity: Option<i64> = .None,
+    pub error_id: Option<i64> = .None,
+    pub failures: i64 = 0,
+    pub first_failure: Option<i64> = .None,
+    pub last_failure: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Step { @std.Json(rename: "type") pub kind: drainboard.ActionType, pub queue: str, pub ids: Vec<str> = [] }
+
+@derive(Eq, Show, std.Json)
+pub struct Problem {
+    pub kind: Kind,
+    pub source: str,
+    pub queue: str,
+    pub cause: str,
+    pub evidence: Evidence,
+    pub jobs: Vec<str>,
+    pub advice: str,
+    pub fix: Fix,
+    pub action: Option<Step>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report { pub checked: i64, pub problems: Vec<Problem> }
+
+pub fn Kind.rank(k: Kind) -> u64 {
+    match k {
+        .SourceDown | .Starting => 0
+        .NoWorker => 1
+        .Paused => 2
+        .Overdue => 3
+        .Stuck => 4
+        .RepeatedError => 5
+        .Failing => 6
+        .Abandoned => 7
+    }
+}
+
+pub fn sorted(problems: Vec<Problem>) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for rank in 0..8u64 { for p in problems { if p.kind.rank() == rank { out.push(p.clone()) } } }
+    out
+}
+
+fn since(at: Option<i64>, now: i64) -> i64 { if at is .Some(t) { now - drainboard.sane(t) } else { 0 } }
+
+fn span(ms: i64) -> str {
+    let (n, unit): (i64, str) = if ms >= 48 * HOUR { (ms / (24 * HOUR), "day") } else if ms >= HOUR { (ms / HOUR, "hour") } else { (std.num.max(ms / MINUTE, 1), "minute") }
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}
+
+fn seen(q: drainboard.QueueNow) -> Evidence {
+    Evidence {
+        waiting: q.counts.waiting, delayed: q.counts.delayed, failed: q.counts.failed, workers: q.workers,
+        oldest_waiting: q.oldest_waiting, oldest_due: q.oldest_due, last_activity: q.last_activity,
+    }
+}
+
+pub fn starting(source: str) -> Problem {
+    Problem {
+        kind: .Starting, source: source.clone(), queue: "", cause: "Drainboard has just started and is reading this source for the first time.", evidence: Evidence {}, jobs: [],
+        advice: "Nothing is known about its queues yet. Ask again in a minute.", fix: .Person, action: .None,
+    }
+}
+
+pub fn down(source: str, error: str) -> Problem {
+    Problem {
+        kind: .SourceDown, source: source.clone(), queue: "", cause: "Drainboard cannot read this source: $error", evidence: Evidence {}, jobs: [],
+        advice: "Check that the queue system is up and that Drainboard's address and password for it are right.", fix: .Person, action: .None,
+    }
+}
+
+pub fn queue(source: str, q: drainboard.QueueNow, now: i64) -> Option<Problem> {
+    let waited = if q.counts.waiting > 0 { since(q.oldest_waiting, now) } else { 0 }
+    let late = since(q.oldest_due, now)
+    let idle = since(q.last_activity, now)
+    let unstaffed = q.workers is .Some(0)
+    let found = Problem { kind: .Stuck, source: source.clone(), queue: q.name.clone(), cause: "", evidence: seen(q), jobs: [], advice: "", fix: .Person, action: .None }
+    if unstaffed && idle > ABANDONED_AFTER {
+        found.kind = .Abandoned
+        found.cause = "No worker is connected and nothing has happened here for ${span(idle)}. It still holds ${q.counts.failed} failed, ${q.counts.delayed} delayed and ${q.counts.waiting} waiting jobs."
+        found.advice = "Search the code for this queue name. If nothing uses it, a person can delete it with BullMQ's queue.obliterate(). Do not retry its jobs: nothing would run them."
+        return .Some(found)
+    }
+    if q.paused && (q.counts.waiting > 0 || late > MINUTE) {
+        found.kind = .Paused
+        found.cause = "The queue is paused with ${q.counts.waiting} jobs waiting."
+        found.advice = "Somebody paused it. Ask who and why before you resume it; an admin can see it in the audit log."
+        found.action = .Some(Step { kind: .Resume, queue: q.name.clone() })
+        return .Some(found)
+    }
+    if unstaffed && (waited > MINUTE || late > MINUTE) {
+        found.kind = .NoWorker
+        found.cause = "Jobs are ready to run, but no worker is connected. The oldest has waited ${span(std.num.max(waited, late))}."
+        found.advice = "Start or redeploy the worker for this queue, and read its logs if it stopped. Retrying does nothing until a worker connects."
+        return .Some(found)
+    }
+    if late > LATE_AFTER {
+        found.kind = .Overdue
+        found.cause = "A delayed job should have started ${span(late)} ago."
+        found.advice = "A worker moves delayed jobs when they are due. Check that the connected worker is alive, not blocked and not at its limit."
+        return .Some(found)
+    }
+    if waited > LATE_AFTER {
+        found.cause = "The oldest job has waited ${span(waited)}."
+        found.advice = "The workers do not keep up. Check for slow jobs in get_metrics, then add workers or raise their concurrency."
+        return .Some(found)
+    }
+    .None
+}
+
+pub fn rate(source: str, q: drainboard.QueueNow, recent: drainboard.store.Recent) -> Option<Problem> {
+    let finished = recent.completed + recent.failed
+    if finished == 0 || recent.failed * 100 < finished * FAILING_PERCENT { return .None }
+    let evidence = seen(q)
+    evidence.failures = recent.failed
+    .Some(Problem {
+        kind: .Failing, source: source.clone(), queue: q.name.clone(), cause: "${recent.failed * 100 / finished}% of the jobs that finished in the last hour failed.", evidence: evidence, jobs: [],
+        advice: "The failures have different causes, or happened less than three times each. Read them with list_errors for this queue.", fix: .Code, action: .None,
+    })
+}
+
+pub fn outage(message: str) -> bool {
+    let text = std.text.ascii_lower_str(message)
+    for word in OUTAGES { if text.contains(word) { return true } }
+    false
+}
+
+pub fn repeated(g: drainboard.store.Group, q: drainboard.QueueNow, now: i64) -> bool {
+    let quiet = now - g.last_at
+    g.count >= REPEATED && (q.counts.failed > 0 || quiet < CALM_AFTER) && !(q.workers is .Some(0) && since(q.last_activity, now) > ABANDONED_AFTER)
+}
+
+pub fn failing(d: drainboard.store.GroupDetail, q: drainboard.QueueNow, completed_since: i64, now: i64) -> Problem {
+    let g = d.group
+    let evidence = seen(q)
+    evidence.error_id = .Some(g.id)
+    evidence.failures = g.count
+    evidence.first_failure = .Some(g.first_at)
+    evidence.last_failure = .Some(g.last_at)
+    let ids = [j.id.clone() for j in d.jobs]
+    let over = outage(g.message) && q.counts.failed > 0 && !(q.workers is .Some(0)) && now - g.last_at > CALM_AFTER && completed_since > 0
+    Problem {
+        kind: .RepeatedError,
+        source: g.source.clone(),
+        queue: g.queue.clone(),
+        cause: "${g.job} failed ${g.count} times with the same error: ${g.message}",
+        evidence: evidence,
+        jobs: [id.clone() for id in ids.slice(0, std.num.min(ids.len(), 5))],
+        advice: if over { "This looks like an outage that has passed: it has not happened for ${span(now - g.last_at)}, and $completed_since jobs have finished since. Check that running these jobs twice does no harm, then retry them." } else { "Read the stack trace with get_error, fix the cause in the code, deploy it, then retry. Retrying first repeats the failure." },
+        fix: if over { .Safe } else { .Code },
+        action: if over { .Some(Step { kind: .Retry, queue: g.queue.clone(), ids: ids }) } else { .None },
+    }
+}

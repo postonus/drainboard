@@ -1,6 +1,6 @@
 namespace drainboard.agent
 
-const GUIDE: str = "Drainboard shows background jobs from every connected queue system. Start with list_queues or list_errors. A job is addressed by source, queue and id. Payload fields that look secret arrive as [redacted]; send [redacted] back in an edit to keep the stored value."
+const GUIDE: str = "Drainboard shows background jobs from every connected queue system. Start with diagnose: it lists every problem with its cause, evidence, advice and whether you may fix it. fix is safe (send action to run_action with the source), person (tell someone, do not act) or code (fix the code and deploy before a retry). If checked is 0 or a problem is starting, wait a minute and ask again. Send dryRun first to see what an action would change. You cannot delete. A job is addressed by source, queue and id. Payload fields that look secret arrive as [redacted]; send [redacted] back in an edit to keep the stored value."
 
 const QUEUE: str = "\"source\":{\"type\":\"string\"},\"queue\":{\"type\":\"string\"}"
 const STATES: str = "{\"type\":\"string\",\"enum\":[\"waiting\",\"active\",\"delayed\",\"retrying\",\"blocked\",\"completed\",\"failed\",\"cancelled\"]}"
@@ -47,9 +47,10 @@ fn tool(name: str, about: str, properties: str, required: str, reads: bool) -> m
 
 fn tools(changes: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
     let out = [
+        tool("diagnose", "Find what is wrong in every queue: no worker, paused, overdue, stuck, the same error three times or more, many failures, or abandoned. Each problem has its cause, evidence, sample job ids, advice and whether it is safe to fix now. Start here.", "", "", true)?,
         tool("list_sources", "List connected queue systems, their health, and the states and actions each supports.", "", "", true)?,
         tool("list_queues", "List every queue with job counts per state, whether it is paused, and the last hour of throughput.", "\"source\":{\"type\":\"string\"}", "", true)?,
-        tool("list_errors", "List failures grouped by cause, newest first. The best place to start when something is broken.", "\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\",\"ignored\"]},$QUEUE,\"search\":{\"type\":\"string\"}", "", true)?,
+        tool("list_errors", "List failures grouped by cause, newest first. Includes failures from before Drainboard was installed, while their jobs are kept.", "\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\",\"ignored\"]},$QUEUE,\"search\":{\"type\":\"string\"}", "", true)?,
         tool("get_error", "Get one error group with its stack trace and recent failed job ids.", "\"id\":{\"type\":\"integer\"}", "\"id\"", true)?,
         tool("list_jobs", "List the jobs of a queue in one state. Pass search to match the name, payload or error.", "$QUEUE,\"state\":$STATES,\"search\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\",\"maximum\":200}", "\"source\",\"queue\",\"state\"", true)?,
         tool("get_job", "Get one job with its payload, failures, logs, result and relatives.", "$QUEUE,\"id\":{\"type\":\"string\"}", "\"source\",\"queue\",\"id\"", true)?,
@@ -58,10 +59,10 @@ fn tools(changes: bool) -> Vec<mcp.Tool> fails { mcp.Error } {
         tool("list_schedules", "List recurring schedules with their next run.", "", "", true)?,
     ]
     if changes {
-        out.push(tool("run_action", "Change jobs or a queue. retry, promote, cancel, remove and edit take job ids. enqueue takes name and data. pause, resume and retry_all act on the whole queue. clean deletes every job in a state for good. remove_schedule takes schedule ids.",
-            "$QUEUE,\"type\":{\"type\":\"string\",\"enum\":[\"retry\",\"promote\",\"cancel\",\"remove\",\"edit\",\"enqueue\",\"pause\",\"resume\",\"retry_all\",\"clean\",\"remove_schedule\"]},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"state\":$STATES,\"name\":{\"type\":\"string\"},\"data\":{},\"delayMs\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"attempts\":{\"type\":\"integer\"}",
+        out.push(tool("run_action", "Change jobs or a queue. Send dryRun true first: it changes nothing and says what would change. remove, clean and remove_schedule delete, so they only work as a dry run here. retry, promote, cancel, remove and edit take job ids. enqueue takes name and data. pause, resume and retry_all act on the whole queue. clean deletes every job in a state for good. remove_schedule takes schedule ids.",
+            "$QUEUE,\"type\":{\"type\":\"string\",\"enum\":[\"retry\",\"promote\",\"cancel\",\"remove\",\"edit\",\"enqueue\",\"pause\",\"resume\",\"retry_all\",\"clean\",\"remove_schedule\"]},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"state\":$STATES,\"name\":{\"type\":\"string\"},\"data\":{},\"delayMs\":{\"type\":\"integer\"},\"priority\":{\"type\":\"integer\"},\"attempts\":{\"type\":\"integer\"},\"dryRun\":{\"type\":\"boolean\"}",
             "\"source\",\"queue\",\"type\"", false)?)
-        out.push(tool("retry_error", "Retry the recent failed jobs of one error group.", "\"id\":{\"type\":\"integer\"}", "\"id\"", false)?)
+        out.push(tool("retry_error", "Retry the recent failed jobs of one error group. Fix the cause first.", "\"id\":{\"type\":\"integer\"},\"dryRun\":{\"type\":\"boolean\"}", "\"id\"", false)?)
     }
     out.push(tool("set_error_status", "Resolve, ignore or reopen an error group. A resolved group opens again when it recurs.", "\"id\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\",\"enum\":[\"open\",\"resolved\",\"ignored\"]}", "\"id\",\"status\"", false)?)
     out
@@ -80,6 +81,7 @@ pub fn server(settings: drainboard.api.Settings) -> mcp.http.Server fails { drai
 }
 
 @derive(std.Json)
+@std.Json(rename_all: "camelCase")
 struct Asked {
     source: str = "",
     queue: str = "",
@@ -90,6 +92,7 @@ struct Asked {
     offset: i64 = 0,
     limit: i64 = 20,
     range: str = "1h",
+    dry_run: bool = false,
 }
 
 fn answer(settings: drainboard.api.Settings, who: drainboard.api.Person, call: mcp.Tool.Call) -> str needs { drainboard.api.Needs } fails { drainboard.Fault } {
@@ -97,6 +100,7 @@ fn answer(settings: drainboard.api.Settings, who: drainboard.api.Person, call: m
     let id = asked.id.as_i64() ?? 0
     let text_id = asked.id.as_str() ?? "$id"
     match call.name {
+        "diagnose" => std.json.encode(drainboard.api.diagnose(settings, true)?)
         "list_sources" => std.json.encode(drainboard.api.sources())
         "list_queues" => std.json.encode(drainboard.api.queues(asked.source))
         "list_errors" => std.json.encode(drainboard.api.errors(if asked.status.is_empty() { "open" } else { asked.status.clone() }, asked.source, asked.queue, asked.search)?)
@@ -108,9 +112,9 @@ fn answer(settings: drainboard.api.Settings, who: drainboard.api.Person, call: m
         "list_schedules" => std.json.encode(drainboard.api.schedules(settings))
         "run_action" => {
             let action = call.decode<drainboard.Action>() catch { e => fail drainboard.fault(.Invalid, "The arguments do not match: $e") }
-            std.json.encode(drainboard.api.act(settings, who, asked.source, action)?)
+            std.json.encode(drainboard.api.act(settings, who, asked.source, action, true)?)
         }
-        "retry_error" => std.json.encode(drainboard.api.retry_error(settings, who, id)?)
+        "retry_error" => std.json.encode(drainboard.api.retry_error(settings, who, id, asked.dry_run)?)
         "set_error_status" => {
             if who.role.rank() < drainboard.api.Role.Operator.rank() { fail drainboard.fault(.Forbidden, "This needs the operator role") }
             std.json.encode(drainboard.api.set_error(id, who, asked.status)?)

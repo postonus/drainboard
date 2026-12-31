@@ -9,6 +9,9 @@ _openapi:
       title: List connected queue systems
       url: '#list-connected-queue-systems'
     - depth: 2
+      title: List what is wrong, why, and what to do about it
+      url: '#list-what-is-wrong-why-and-what-to-do-about-it'
+    - depth: 2
       title: List queues across every source
       url: '#list-queues-across-every-source'
     - depth: 2
@@ -18,6 +21,8 @@ _openapi:
     headings:
       - content: List connected queue systems
         id: list-connected-queue-systems
+      - content: List what is wrong, why, and what to do about it
+        id: list-what-is-wrong-why-and-what-to-do-about-it
       - content: List queues across every source
         id: list-queues-across-every-source
       - content: Throughput, latency and depth over time
@@ -32,7 +37,7 @@ export default function Layout(props) {
   return (
     <>
       {props.children}
-      <OpenAPIPage document="../api/openapi.yaml" webhooks={[]} operations={[{"path":"/sources","method":"get"},{"path":"/queues","method":"get"},{"path":"/metrics","method":"get"}]} showTitle showDescription />
+      <OpenAPIPage document="../api/openapi.yaml" webhooks={[]} operations={[{"path":"/sources","method":"get"},{"path":"/problems","method":"get"},{"path":"/queues","method":"get"},{"path":"/metrics","method":"get"}]} showTitle showDescription />
     </>
   );
 }

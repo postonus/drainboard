@@ -17,7 +17,7 @@ pub fn View.waiting(name: str) -> View {
     View {
         name: name.clone(),
         info: Info { kind: "", version: "", states: [], actions: [], schedules: false, note: "" },
-        error: "Connecting",
+        error: CONNECTING,
         seen_at: .None,
         names: [],
         queues: [],
@@ -91,6 +91,8 @@ pub layer LiveOf(names: Vec<str>, code: str): Live {
     }
 }
 
+pub const CONNECTING: str = "Connecting"
+
 pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
 fn collect_once(source: Source, mut view: View, mut tracker: drainboard.bullmq.Tracker, rescan: bool) needs { Reach, sql.Db } fails { Fault, sql.Error } {
@@ -133,11 +135,11 @@ pub fn collect(sources: Vec<Source>, at: u64, stop: std.sync.Atomic<bool>) needs
     }
 }
 
-pub fn sweep(stop: std.sync.Atomic<bool>) needs { sql.Db, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn sweep(stop: std.sync.Atomic<bool>) needs { sql.Db, Live, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let beats: u64 = 0
     while !stop.load(.Acquire) {
         if beats % 36_000 == 0 {
-            if (try drainboard.store.prune(now_ms())) is .Err(e) { std.sys.Stdio.eprintln("Could not prune history: $e") }
+            if (try drainboard.store.prune(now_ms(), Live.views())) is .Err(e) { std.sys.Stdio.eprintln("Could not prune history: $e") }
         }
         beats += 1
         let _ = try std.tasks.sleep(std.time.millis(100))

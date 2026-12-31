@@ -49,12 +49,14 @@ The states are `waiting`, `active`, `delayed`, `retrying`, `blocked`, `completed
     "paused": false,
     "counts": { "waiting": 12, "active": 2, "delayed": 0, "retrying": 0, "blocked": 0, "completed": 940, "failed": 3, "cancelled": 0 },
     "oldestWaiting": 1798688234104,
-    "workers": 4
+    "workers": 4,
+    "oldestDue": 1798691834104,
+    "lastActivity": 1798688234104
   }
 ]
 ```
 
-`workers` is optional. Send it and the board warns when jobs wait and no worker is connected.
+`workers` is optional. Send it and the board warns when jobs wait and no worker is connected. `oldestDue`, when the next delayed job should run, and `lastActivity`, when anything last happened, are optional too. They let the board find overdue jobs and abandoned queues.
 
 ### `GET /events?cursor=`
 
@@ -80,7 +82,7 @@ Drainboard asks every two seconds and sends back the cursor from your last answe
 }
 ```
 
-`kind` is `completed`, `failed` or `retried`. Use a `count` of up to 100,000 to report several finished jobs at once.
+`kind` is `completed`, `failed`, `retried` or `kept`. Send `kept` with a `jobId` for a job that failed before Drainboard was connected: it joins the errors and stays out of the charts. Use a `count` of up to 100,000 to report several finished jobs at once.
 
 ### Jobs and actions
 
