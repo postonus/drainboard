@@ -1,19 +1,22 @@
 import { useQuery } from '@tanstack/react-query'
 import { createFileRoute, Link } from '@tanstack/react-router'
+import { lazy, Suspense, type ReactNode } from 'react'
 import * as z from 'zod'
 
 import { Lane, LaneLegend } from '@/components/lane'
 import { CHART_VIEWS, MetricsPanel, Picker, rangeOptions } from '@/components/metrics-panel'
-import { Empty, Loaded, Page, Panel, Section } from '@/components/page'
+import { Empty, Loaded, Loading, Page, Panel, Section } from '@/components/page'
 import { rowLink } from '@/components/row-link'
 import { attentionReason } from '@/features/attention'
 import { ErrorTable } from '@/features/error-table'
 import {
   errorsQuery,
+  metricsQuery,
   queuesQuery,
   RANGES,
   sourcesQuery,
   type Counts,
+  type Range,
   type Queue,
   type Source,
 } from '@/lib/api'
@@ -27,8 +30,26 @@ export const Route = createFileRoute('/_app/')({
   component: Overview,
 })
 
+const SuccessGauge = lazy(() =>
+  import('@/features/success-gauge').then((module) => ({ default: module.SuccessGauge })),
+)
+const LiveQueue = lazy(() =>
+  import('@/features/live-queue').then((module) => ({ default: module.LiveQueue })),
+)
+const JobFlow = lazy(() => import('@/features/job-flow').then((module) => ({ default: module.JobFlow })))
+const FailureHeatmap = lazy(() =>
+  import('@/features/failure-heatmap').then((module) => ({ default: module.FailureHeatmap })),
+)
+
 const SHOWN = 5
 const NEWEST = 8
+const RANGE_NOTE: Record<Range, string> = {
+  '1h': 'Last hour',
+  '6h': 'Last 6 hours',
+  '24h': 'Last 24 hours',
+  '7d': 'Last 7 days',
+  '30d': 'Last 30 days',
+}
 const NONE: Counts = {
   waiting: 0,
   active: 0,
@@ -53,6 +74,18 @@ function total(queues: Queue[]): Counts {
     sum.cancelled += counts.cancelled
   }
   return sum
+}
+
+function ChartCard({ title, note, children }: { title: string; note: string; children: ReactNode }) {
+  return (
+    <Panel className="flex min-w-0 flex-col gap-3 p-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="text-[0.9375rem] font-semibold tracking-tight">{title}</h2>
+        <span className="text-muted-foreground text-xs whitespace-nowrap">{note}</span>
+      </div>
+      <Suspense fallback={<Loading rows={4} />}>{children}</Suspense>
+    </Panel>
+  )
 }
 
 function SourceRow({ source, queues }: { source: Source; queues: Queue[] }) {
@@ -83,6 +116,7 @@ function Overview() {
   const { range, view } = Route.useSearch()
   const navigate = Route.useNavigate()
   const sources = useQuery(sourcesQuery)
+  const metrics = useQuery(metricsQuery(range))
   const queues = useQuery(queuesQuery)
   const errors = useQuery(errorsQuery({ status: 'open' }))
 
@@ -106,7 +140,30 @@ function Overview() {
         onView={(next) =>
           navigate({ search: (old) => ({ ...old, view: next }), replace: true, resetScroll: false })
         }
+        aside={
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
+            <ChartCard title="Success rate" note={RANGE_NOTE[range]}>
+              <Loaded query={metrics} rows={3}>
+                {({ totals }) => <SuccessGauge completed={totals.completed} failed={totals.failed} />}
+              </Loaded>
+            </ChartCard>
+            <ChartCard title="Running or waiting" note="Live">
+              <LiveQueue />
+            </ChartCard>
+          </div>
+        }
       />
+
+      <div className="grid gap-3 xl:grid-cols-[3fr_2fr]">
+        <ChartCard title="Where jobs went" note="Last hour">
+          <Loaded query={queues}>{(list) => <JobFlow queues={list} />}</Loaded>
+        </ChartCard>
+        <ChartCard title="When jobs fail" note="Last 24 hours, open errors">
+          <Loaded query={errors}>
+            {(groups) => <FailureHeatmap groups={groups} at={errors.dataUpdatedAt} />}
+          </Loaded>
+        </ChartCard>
+      </div>
 
       <div className="grid gap-6 xl:grid-cols-[2fr_3fr]">
         <div className="flex min-w-0 flex-col gap-6">

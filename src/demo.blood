@@ -82,12 +82,14 @@ fn Board.backfill(mut b: Board) {
     let start = b.clock - minutes * 60_000
     for m in 0..minutes {
         let at = start + m * 60_000
-        let turn = m % 180
-        let busy = 80 + (if turn < 90 { turn } else { 180 - turn }) / 3
+        let night = std.num.max(420 - (if m > 700 { m - 700 } else { 700 - m }), 0)
+        let busy = 98 - 50 * night / 420 * night / 420
         for i in 0..b.shapes.len() {
             let outage = b.shapes[i].queue == "webhooks" && minutes - m > 22 && minutes - m < 31
             let total = (b.shapes[i].per_minute * (busy - 6 + b.roll(13)) + b.roll(100)) / 100
-            let failed = (total * (if outage { 45 } else { b.shapes[i].fail_percent }) + b.roll(100)) / 100
+            let hours_ago = (minutes - m) / 60
+            let rough = (b.shapes[i].queue == "payments" && hours_ago > 5 && hours_ago < 9) || (b.shapes[i].queue == "image-resize" && hours_ago > 12 && hours_ago < 15)
+            let failed = (total * (if outage { 45 } else if rough { b.shapes[i].fail_percent * 4 } else { b.shapes[i].fail_percent }) + b.roll(100)) / 100
             let run = b.shapes[i].run_ms * (80 + b.roll(50)) / 100
             if total > failed {
                 b.log.push(drainboard.Event { queue: b.shapes[i].queue.clone(), kind: .Completed, at: at, count: total - failed, run_ms: .Some(run), wait_ms: .Some(300 + b.roll(500)) })

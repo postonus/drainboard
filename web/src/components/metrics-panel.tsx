@@ -1,11 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 
 import { Loaded, Panel } from '@/components/page'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { metricsQuery, RANGES, type Metrics, type Range } from '@/lib/api'
 import { axisTime, formatCount, formatDuration } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
 import type { ChartView } from './metrics-chart'
 
@@ -80,7 +81,7 @@ function Headlines({ metrics, points }: { metrics: Metrics; points: Metrics['poi
         label="Completed"
         value={formatCount(completed)}
         note={`${formatCount(Math.round(completed / Math.max(minutes, 1)))} a minute`}
-        color="var(--state-active)"
+        color="var(--state-completed)"
         points={series('completed')}
         format={formatCount}
         time={time}
@@ -123,12 +124,14 @@ export function MetricsPanel({
   onView,
   source,
   queue,
+  aside,
 }: {
   range: Range
   view: ChartView
   onView: (view: ChartView) => void
   source?: string
   queue?: string
+  aside?: ReactNode
 }) {
   const query = useQuery(metricsQuery(range, source, queue))
   return (
@@ -139,12 +142,15 @@ export function MetricsPanel({
           <Suspense fallback={<Skeleton className="h-120 rounded-xl" />}>
             <div className="flex flex-col gap-3">
               <Headlines metrics={metrics} points={points} />
-              <Panel className="relative p-4">
-                <div className="mb-3 flex sm:absolute sm:top-3 sm:right-3 sm:mb-0">
-                  <Picker label="Chart" options={viewOptions} value={view} onChange={onView} />
-                </div>
-                <MetricsChart points={points} view={view} />
-              </Panel>
+              <div className={cn('grid gap-3', aside && 'xl:grid-cols-[minmax(0,1fr)_20rem]')}>
+                <Panel className="relative p-4">
+                  <div className="mb-3 flex sm:absolute sm:top-3 sm:right-3 sm:mb-0">
+                    <Picker label="Chart" options={viewOptions} value={view} onChange={onView} />
+                  </div>
+                  <MetricsChart points={points} view={view} />
+                </Panel>
+                {aside}
+              </div>
             </div>
           </Suspense>
         )

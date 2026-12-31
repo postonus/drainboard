@@ -1,6 +1,7 @@
 import { createFileRoute, Link } from '@tanstack/react-router';
 import { HomeLayout } from 'fumadocs-ui/layouts/home';
 import { baseOptions } from '@/lib/layout.shared';
+import { Film } from '@/components/film';
 import { gitConfig, siteUrl } from '@/lib/shared';
 
 const description =
@@ -59,22 +60,7 @@ function Home() {
             </a>
           </div>
         </section>
-        <picture className="overflow-hidden rounded-xl border">
-          <img
-            src="/overview-light.png"
-            width={2720}
-            height={1700}
-            className="dark:hidden"
-            alt="The Drainboard overview: throughput, sources, queues needing attention and new errors"
-          />
-          <img
-            src="/overview-dark.png"
-            width={2720}
-            height={1700}
-            className="hidden dark:block"
-            alt="The Drainboard overview: throughput, sources, queues needing attention and new errors"
-          />
-        </picture>
+        <Film />
         <section className="grid gap-8 md:grid-cols-3">
           {reasons.map((reason) => (
             <div key={reason.page} className="flex flex-col gap-2">

@@ -34,6 +34,8 @@ The tests need Redis on `TEST_REDIS_URL` and Postgres on `TEST_POSTGRES_URL`. Th
 
 Every page is a plain file, so hosting is free at any traffic. `pnpm run deploy` in `docs/` builds it and puts it on Cloudflare Pages as drainboard.pages.dev.
 
+The film on the home page is a recording of the demo. Start `drainboard --demo` and run `node tools/film.mjs`.
+
 ## Release
 
 Set the version in `package.blood`, commit, and push a tag like `v0.1.0`. The release workflow builds the binaries, the container image and the npm packages.

@@ -15,7 +15,7 @@ const VIEWS: Record<ChartView, { label: string; series: Series[]; format: (value
   throughput: {
     label: 'Finished jobs',
     series: [
-      { key: 'completed', label: 'Completed', color: 'var(--state-active)' },
+      { key: 'completed', label: 'Completed', color: 'var(--state-completed)' },
       { key: 'failed', label: 'Failed', color: 'var(--state-failed)' },
     ],
     format: formatCount,
@@ -70,7 +70,7 @@ export function MetricsChart({ points, view }: { points: Metrics['points']; view
         accessibility={{ label, names, table: 'toggle' }}
         animationDuration={500}
         aspectRatio="auto"
-        className="h-64"
+        className="h-72 xl:h-[22.5rem]"
         data={points.map((point) => ({ ...point, date: new Date(point.at) }))}
         margin={{ top: 12, right: 8, bottom: 28, left: view === 'duration' ? 60 : 40 }}
         xDataKey="date"

@@ -18,7 +18,7 @@ export function Spark({
       barGap={2}
       barRadius={1}
       className="shrink-0 border-b"
-      color={tone === 'failure' ? 'var(--state-failed)' : 'var(--state-active)'}
+      color={tone === 'failure' ? 'var(--state-failed)' : 'var(--state-completed)'}
       data={values}
       dataKey={(value) => value}
       height={24}
